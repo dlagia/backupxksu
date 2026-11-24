@@ -30,4 +30,4 @@ Panduan lengkap operasional mandiri (tanpa bantuan AI): baca **[PANDUAN.md](PAND
 - **[Najip](https://github.com/Najip/KernelSU_SUSFS_Samsung_SM-A325X)** — arsitektur glue parent-kernel SUSFS di atas xxKSU & `0002-susfs-lifecycle-calls.patch` (GPL-2.0).
 - **JackA1ltman**, **simonpunk (SUSFS)**, **maxsteeel (NoMount)**, **kdrag0n (proton-clang)**, **vlxlxlv (AnyKernel3)**.
 
-Lisensi: **GPL-2.0-only** (lihat [LICENSE](LICENSE)).
+Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE)); modul kernel `kernel/` mengikuti lisensi hulu **GPL-2.0** yang kompatibel dengan kernel Linux.

@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Feature Request
-    url: https://github.com/tiann/KernelSU/issues/1705
-    about: "We do not accept external Feature Requests, see this link for more details."
+  - name: Panduan operasional (baca dulu)
+    url: https://github.com/dlagia/backupxksu/blob/final/PANDUAN.md
+    about: "Cara memantau pin, membangun, menandai rilis terbukti boot, dan pulih dari bootloop."
+  - name: Laporan celah keamanan
+    url: https://github.com/dlagia/backupxksu/security/advisories/new
+    about: "Laporkan celah keamanan secara privat, bukan lewat Issue publik."

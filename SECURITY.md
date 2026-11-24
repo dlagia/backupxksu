@@ -1,7 +1,5 @@
-# Reporting Security Issues
+# Melaporkan Masalah Keamanan
 
-The KernelSU team and community take security bugs in KernelSU seriously. We appreciate your efforts to responsibly disclose your findings, and will make every effort to acknowledge your contributions.
+Laporkan celah keamanan di `dlagia/backupxksu` (build kernel Xiaomi Rosemary, xxKSU, dan Manager APK) secara privat lewat tab **Security -> Report a vulnerability** di <https://github.com/dlagia/backupxksu/security/advisories/new>. Jangan membuka Issue publik untuk celah yang belum diperbaiki.
 
-To report a security issue, please use the GitHub Security Advisory ["Report a Vulnerability"](https://github.com/tiann/KernelSU/security/advisories/new) tab, or you can mailto [weishu](mailto:twsxtd@gmail.com) directly.
-
-The KernelSU team will send a response indicating the next steps in handling your report. After the initial reply to your report, the security team will keep you informed of the progress towards a fix and full announcement, and may ask for additional information or guidance.
+Celah yang berasal dari proyek hulu (KernelSU `tiann/KernelSU`, xxKSU `backslashxx/KernelSU`, SUSFS, NoMount) sebaiknya juga dilaporkan ke pengelola hulu masing-masing.
