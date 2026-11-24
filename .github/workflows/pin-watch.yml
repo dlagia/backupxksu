@@ -97,7 +97,14 @@ jobs:
               bawa=""
               while read -r baris_tahan; do
                 [ -n "$baris_tahan" ] || continue
-                sha_tahan=$(printf '%s' "$baris_tahan" | awk '{print $3}')
+                sha_tahan=$(printf '%s' "$baris_tahan" | awk '{print $4}')
+                if [ "$sha_tahan" = "SELALU" ]; then
+                  continue
+                fi
+                if ! printf '%s' "$sha_tahan" | grep -qxE '[0-9a-f]{40}'; then
+                  bawa="baris # TAHAN rusak (field 4='${sha_tahan:-kosong}')"
+                  break
+                fi
                 if [ "$sha_tahan" = "$pin" ]; then
                   bawa="pin PERSIS SHA yang ditahan"
                   break
@@ -117,7 +124,7 @@ jobs:
                   bawa="\`${sha_tahan:0:9}\` LELUHUR pin ($st_tahan, behind_by 0) - kodenya ikut dikompilasi"
                   break
                 fi
-              done < <(grep -E "^# TAHAN ${pola_nama} [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
+              done < <(tr -d '\r' < "$WF" | grep -E "^# TAHAN ${pola_nama} ([0-9a-f]{40}|SELALU)([[:space:]].*)?$" || true)
               if [ -n "$bawa" ]; then
                 printf '| %s | `%s` | `%s` | di HEAD | **PERLU AUDIT** - pin membawa SHA yang ditahan: %s. Audit ulang lalu hapus baris `# TAHAN`-nya, atau turunkan pin |\n' \
                   "$nama" "${pin:0:9}" "${head:0:9}" "$bawa" >> "$TABEL"
@@ -208,7 +215,22 @@ jobs:
             ditahan=0
             while read -r baris_tahan; do
               [ -n "$baris_tahan" ] || continue
-              sha_tahan=$(printf '%s' "$baris_tahan" | awk '{print $3}')
+              sha_tahan=$(printf '%s' "$baris_tahan" | awk '{print $4}')
+              if [ "$sha_tahan" = "SELALU" ]; then
+                vonis="**DITAHAN PERMANEN** - dikunci permanen di \`${pin:0:9}\` (\`# TAHAN ${pola_nama} SELALU\`)"
+                echo 1 > /tmp/perlu_audit
+                aman=0
+                tahan_info="$baris_tahan"
+                ditahan=1
+                break
+              fi
+              if ! printf '%s' "$sha_tahan" | grep -qxE '[0-9a-f]{40}'; then
+                vonis="**PERLU AUDIT** - baris \`# TAHAN\` rusak (field 4='${sha_tahan:-kosong}')"
+                echo 1 > /tmp/perlu_audit
+                aman=0
+                tahan_info="$baris_tahan"
+                break
+              fi
               relasi=""
               if [ "$sha_tahan" = "$head" ]; then
                 relasi="HEAD PERSIS SHA yang ditahan"
@@ -238,7 +260,7 @@ jobs:
               tahan_info="$baris_tahan"
               ditahan=1
               break
-            done < <(grep -E "^# TAHAN ${pola_nama} [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
+            done < <(tr -d '\r' < "$WF" | grep -E "^# TAHAN ${pola_nama} ([0-9a-f]{40}|SELALU)([[:space:]].*)?$" || true)
 
             printf '| %s | `%s` | `%s` | %s | %s |\n' \
               "$nama" "${pin:0:9}" "${head:0:9}" "$ket" "$vonis" >> "$TABEL"

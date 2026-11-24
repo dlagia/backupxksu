@@ -121,13 +121,27 @@ jobs:
           fi
 
           # Penjaga # TAHAN: menolak tanpa peduli paksa (khusus komponen $NAMA).
-          grep -E "^# TAHAN ${NAMA} [0-9a-f]{40}([[:space:]].*)?$" pins.env \
+          tr -d '\r' < pins.env | grep -E "^# TAHAN ${NAMA} ([0-9a-f]{40}|SELALU)([[:space:]].*)?$" \
             > /tmp/baris_tahan.txt || true
           TAHAN=""
           RELASI=""
           while read -r BARIS_TAHAN; do
             [ -n "$BARIS_TAHAN" ] || continue
-            SHA_TAHAN="$(printf '%s' "$BARIS_TAHAN" | awk '{print $3}')"
+            SHA_TAHAN="$(printf '%s' "$BARIS_TAHAN" | awk '{print $4}')"
+            if [ "$SHA_TAHAN" = "SELALU" ]; then
+              if [ "$LAMA" != "$BARU" ]; then
+                TAHAN="$BARIS_TAHAN"
+                RELASI="komponen dikunci PERMANEN di ${LAMA:0:9} oleh '# TAHAN ${NAMA} SELALU'"
+                break
+              fi
+              continue
+            fi
+            if ! printf '%s' "$SHA_TAHAN" | grep -qxE '[0-9a-f]{40}'; then
+              echo ""
+              echo "DITOLAK: baris penahanan di pins.env rusak (field 4='${SHA_TAHAN:-kosong}')."
+              echo "  $BARIS_TAHAN"
+              exit 1
+            fi
             if [ "$SHA_TAHAN" = "$BARU" ]; then
               TAHAN="$BARIS_TAHAN"
               RELASI="SHA tujuan PERSIS SHA yang ditahan"

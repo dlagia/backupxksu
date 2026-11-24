@@ -206,8 +206,20 @@ jobs:
             esac
           fi
 
-          # Jaring kelengkapan rilis terpadu: jangan pernah merilis tanpa .zip atau tanpa .apk+ksud.
+          # Jaring kelengkapan & sinkronisasi rilis terpadu: jangan pernah merilis
+          # tanpa .zip atau tanpa .apk+ksud, dan paksa build kedua sisi bila UAPI/package berubah.
           if [ "$lanjut" = "1" ]; then
+            ambil_teks() {
+              gh api "repos/${GITHUB_REPOSITORY}/contents/$1?ref=$2" --jq .content 2>/dev/null |
+                base64 -d 2>/dev/null | tr -d '\r' || true
+            }
+            CUR_KUAPI=$(ambil_teks "kernel/include/uapi/supercall.h" "$GITHUB_SHA" | grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' | awk '{print $2}' | head -n1 || true)
+            CUR_MUAPI=$(ambil_teks "uapi/supercall.h" "$GITHUB_SHA" | grep -oE 'KERNEL_SU_UAPI_VERSION = [0-9]+' | awk '{print $3}' | head -n1 || true)
+            CUR_KPKG=$(ambil_teks "kernel/Makefile" "$GITHUB_SHA" | sed -n 's/^KSU_PACKAGE_NAME := //p' | head -n1 || true)
+            if [ -z "$CUR_KUAPI" ] || [ -z "$CUR_MUAPI" ] || [ "$CUR_KUAPI" != "$CUR_MUAPI" ]; then
+              echo "::error::UAPI mismatch pada commit ini: kernel=${CUR_KUAPI:-?} != manager=${CUR_MUAPI:-?}"
+              exit 1
+            fi
             if [ "$build_kernel" = "0" ] && [ "$HAS_ZIP" != "1" ]; then
               build_kernel=1
               alasan="${alasan}; rilis ${LATEST_TAG:-Latest} belum punya zip kernel -> build_kernel dinaikkan ke 1"
@@ -215,6 +227,16 @@ jobs:
             if [ "$build_manager" = "0" ] && { [ "$HAS_APK" != "1" ] || [ "$HAS_KSUD" != "1" ]; }; then
               build_manager=1
               alasan="${alasan}; rilis ${LATEST_TAG:-Latest} belum punya APK+ksud -> build_manager dinaikkan ke 1"
+            fi
+            if { [ "$build_kernel" = "0" ] || [ "$build_manager" = "0" ]; } && printf '%s' "$BASIS" | grep -qxE '[0-9a-f]{40}'; then
+              PREV_KUAPI=$(ambil_teks "kernel/include/uapi/supercall.h" "$BASIS" | grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' | awk '{print $2}' | head -n1 || true)
+              PREV_MUAPI=$(ambil_teks "uapi/supercall.h" "$BASIS" | grep -oE 'KERNEL_SU_UAPI_VERSION = [0-9]+' | awk '{print $3}' | head -n1 || true)
+              PREV_KPKG=$(ambil_teks "kernel/Makefile" "$BASIS" | sed -n 's/^KSU_PACKAGE_NAME := //p' | head -n1 || true)
+              if [ "$PREV_KUAPI" != "$CUR_KUAPI" ] || [ "$PREV_MUAPI" != "$CUR_MUAPI" ] || [ "$PREV_KPKG" != "$CUR_KPKG" ]; then
+                build_kernel=1
+                build_manager=1
+                alasan="${alasan}; kontrak UAPI/package berubah vs ${LATEST_TAG} (uapi ${PREV_KUAPI:-?}/${PREV_MUAPI:-?} -> ${CUR_KUAPI}/${CUR_MUAPI}, pkg ${PREV_KPKG:-?} -> ${CUR_KPKG:-?}) -> bangun kernel + manager bersama"
+              fi
             fi
           fi
 
@@ -3275,6 +3297,14 @@ jobs:
           print(f"OK: APK warisan terverifikasi ulang ({apk})")
           REVERIFY_APK_PY
             KUAPI=$(grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' kernel/include/uapi/supercall.h | awk '{print $2}')
+            MUAPI=$(grep -oE 'KERNEL_SU_UAPI_VERSION = [0-9]+' uapi/supercall.h | awk '{print $3}')
+            KPKG=$(sed -n 's/^KSU_PACKAGE_NAME := //p' kernel/Makefile | head -n 1)
+            KVER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
+            MIN_KVER=$(grep -oE 'MINIMAL_SUPPORTED_KERNEL = [0-9]+' manager/app/src/main/java/me/weishu/kernelsu/Natives.kt | awk '{print $3}')
+            test -n "$KUAPI" && test "$KUAPI" = "$MUAPI"
+            test "$KPKG" = "me.weishu.kernelsu"
+            test "$KVER" -ge "$MIN_KVER"
+            grep -qF 'check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549")' kernel/manager/apk_sign.c
             MANAGER_MODE="diwariskan & terverifikasi ulang dari \`${PREV_TAG}\`"
           fi
 

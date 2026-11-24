@@ -73,13 +73,14 @@ jobs:
           dup_or_miss = [k for k in req_pins if len(found_pins.get(k, [])) != 1]
           extra_pins = [k for k in found_pins if k not in req_pins]
           tahan_lines = [l for l in lines_pins if l.startswith("# TAHAN ")]
-          tahan_re = re.compile(r"^# TAHAN (" + "|".join(req_pins) + r") [0-9a-f]{40}([ \t].*)?$")
+          tahan_re = re.compile(r"^# TAHAN (" + "|".join(req_pins) + r") ([0-9a-f]{40}|SELALU)([ \t].*)?$")
           bad_tahan = [l for l in tahan_lines if not tahan_re.match(l)]
-          ok1 = (cr_pins == 0 and not bad_lines and not dup_or_miss and not extra_pins and not bad_tahan)
+          has_najip_lock = any(re.match(r"^# TAHAN NAJIP_PIN SELALU([ \t].*)?$", l) for l in tahan_lines)
+          ok1 = (cr_pins == 0 and not bad_lines and not dup_or_miss and not extra_pins and not bad_tahan and has_najip_lock)
           rec(
               "1. Integritas pins.env",
               ok1,
-              f"LF={'OK' if cr_pins==0 else f'{cr_pins} CR'}, 7/7 pin={'OK' if not dup_or_miss else dup_or_miss}, ekstra={extra_pins}, #TAHAN={len(tahan_lines)}" + ("" if not bad_tahan else f", #TAHAN invalid={len(bad_tahan)}"),
+              f"LF={'OK' if cr_pins==0 else f'{cr_pins} CR'}, 7/7 pin={'OK' if not dup_or_miss else dup_or_miss}, ekstra={extra_pins}, #TAHAN={len(tahan_lines)}, Najip-SELALU={'OK' if has_najip_lock else 'HILANG'}" + ("" if not bad_tahan else f", #TAHAN invalid={len(bad_tahan)}"),
           )
 
           # 2. Integritas semua .github/workflows/*.yml
@@ -122,6 +123,12 @@ jobs:
                                   compile(body, f"{wf}:{tag}", "exec")
                               except SyntaxError as exc:
                                   wf_errs.append(f"{wf}:{tag} Python syntax error: {exc}")
+              wf_norm = wf.replace("\\", "/")
+              if wf_norm in (".github/workflows/pin-watch.yml", ".github/workflows/naikkan-pin.yml"):
+                  if "baris_tahan" in text.lower() and "awk '{print $3}'" in text:
+                      wf_errs.append(f"{wf_norm}: # TAHAN masih memotong kolom $3 (wajib $4)")
+                  if "awk '{print $4}'" not in text:
+                      wf_errs.append(f"{wf_norm}: # TAHAN tidak membaca kolom $4")
           rec(
               "2. Audit seluruh workflow",
               len(wf_errs) == 0 and len(wfs) == 8,
@@ -175,6 +182,17 @@ jobs:
               sync_errs.append(f"KSU_VERSION({kver}) < MINIMAL_SUPPORTED_KERNEL({min_kver})")
           if kuapi != muapi:
               sync_errs.append(f"UAPI mismatch kernel={kuapi} != manager={muapi}")
+          k_sup = open("kernel/include/uapi/supercall.h", encoding="utf-8").read()
+          u_sup = open("uapi/supercall.h", encoding="utf-8").read()
+          k_ioctls = [(m.group(1), m.group(2).strip()) for m in re.finditer(r"^#define\s+(KSU_IOCTL_\w+)\s+(.+)$", k_sup, re.M)]
+          u_ioctls = [(m.group(1), m.group(2).strip()) for m in re.finditer(r"^static const __u32\s+(KSU_IOCTL_\w+)\s*=\s*(.+?);$", u_sup, re.M)]
+          if not k_ioctls or k_ioctls != u_ioctls:
+              sync_errs.append(f"IOCTL mismatch kernel({len(k_ioctls)}) != uapi({len(u_ioctls)})")
+          k_feats = re.findall(r"KSU_FEATURE_(\w+)\s*=\s*(\d+)", open("kernel/include/uapi/feature.h", encoding="utf-8").read())
+          u_feats = re.findall(r"KSU_FEATURE_(\w+)\s*=\s*(\d+)", open("uapi/feature.h", encoding="utf-8").read())
+          r_feats = re.findall(r"^\s+\w+\s*=\s*(\d+),", open("userspace/ksud/src/feature_id.rs", encoding="utf-8").read(), re.M)
+          if not k_feats or k_feats != u_feats or [v for _, v in k_feats] != r_feats:
+              sync_errs.append(f"Feature ID mismatch kernel={k_feats} uapi={u_feats} ksud={r_feats}")
           gd = subprocess.run(["git", "describe", "--tags", "--match", "v*", "--always"], text=True, capture_output=True, check=True).stdout.strip()
           if not gd.startswith("v"):
               sync_errs.append(f"git describe --match v* menghasilkan '{gd}' (harus diawali v)")
