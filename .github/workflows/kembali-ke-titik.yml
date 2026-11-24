@@ -1,0 +1,124 @@
+# ============================================================
+# Kembali ke titik - tombol rollback satu klik.
+#
+# Dipakai kalau kernel/manager baru bermasalah (bootloop, app rusak, deteksi):
+#   1. Mencetak tautan langsung zip kernel DAN APK Manager dari rilis titik.
+#   2. Mengembalikan pins.env ke isi pada commit titik itu.
+#   3. Memeriksa apakah workflow build (build-all.yml) dan kode xxKSU lokal
+#      (kernel/, manager/, userspace/ksud/, uapi/) masih sama dengan titik;
+#      jika berbeda, memberi perintah git persis untuk PC dan menolak build
+#      ulang keliru.
+# ============================================================
+name: Kembali ke titik
+
+on:
+  workflow_dispatch:
+    inputs:
+      titik:
+        description: 'Tag titik (titik-YYYYMMDD-HHMMSS). Kosong = titik terbaru, "2" = jaring kedua, "3" = ketiga'
+        required: false
+        type: string
+        default: ''
+      bangun:
+        description: 'Bangun ulang setelah pins.env dikembalikan (biasanya TIDAK perlu: zip & APK titik sudah ada)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: naikkan-pin
+  cancel-in-progress: false
+
+jobs:
+  kembali:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Pilih titik dan kembalikan pins.env
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITIK_IN: ${{ inputs.titik }}
+          BANGUN: ${{ inputs.bangun }}
+        run: |
+          set -euo pipefail
+          git fetch -q --tags --force origin
+          SEMUA=$(git tag -l 'titik-*' | grep -E '^titik-[0-9]{8}-[0-9]{6}$' | LC_ALL=C sort -r || true)
+          [ -n "$SEMUA" ] || { echo "::error::Belum ada satu pun tag titik-*. Tandai dulu rilis yang terbukti boot."; exit 1; }
+          IN="$(printf '%s' "$TITIK_IN" | tr -d '[:space:]')"
+          case "$IN" in
+            '') TITIK=$(printf '%s\n' "$SEMUA" | sed -n 1p) ;;
+            [0-9]|[0-9][0-9]) TITIK=$(printf '%s\n' "$SEMUA" | sed -n "${IN}p") ;;
+            *) TITIK="$IN" ;;
+          esac
+          printf '%s\n' "$SEMUA" | grep -qxF "${TITIK:-x}" || {
+            echo "::error::Titik '${IN}' tidak ada. Yang tersedia:"; printf '%s\n' "$SEMUA"; exit 1; }
+          REL="build-${TITIK#titik-}"
+          SHA=$(git rev-parse "${TITIK}^{commit}")
+          ZIP_URL=$(gh release view "$REL" --json assets --jq '.assets[] | select(.name | endswith(".zip")) | .url' | head -n1 || true)
+          APK_URL=$(gh release view "$REL" --json assets --jq '.assets[] | select(.name | endswith(".apk")) | .url' | head -n1 || true)
+
+          {
+            printf '## Kembali ke %s\n\n' "$TITIK"
+            printf '### 1. Unduh & flash berkas titik ini dulu\n\n'
+            if [ -n "$ZIP_URL" ]; then
+              printf -- '- **Zip kernel titik**: %s\n' "$ZIP_URL"
+            else
+              printf -- '- **Zip rilis `%s` tidak ditemukan** - cek halaman Releases.\n' "$REL"
+            fi
+            if [ -n "$APK_URL" ]; then
+              printf -- '- **APK Manager titik**: %s\n' "$APK_URL"
+            fi
+            printf '\nBoot TWRP -> Install -> pilih zip -> reboot. Langkah lengkap: PANDUAN.md bagian "Pulih dari bootloop".\n\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git show "${SHA}:pins.env" > pins.env
+          if git diff --quiet -- pins.env; then
+            printf '### 2. pins.env\n\nSudah sama dengan %s - tidak ada commit.\n\n' "$TITIK" >> "$GITHUB_STEP_SUMMARY"
+            BERUBAH=0
+          else
+            git add pins.env
+            git commit -q -m "pins: kembali ke ${TITIK} (${SHA:0:9})" \
+              -m "Lewat workflow \"Kembali ke titik\" oleh @${GITHUB_ACTOR}."
+            git push -q origin "HEAD:${GITHUB_REF_NAME}"
+            printf '### 2. pins.env\n\nDikembalikan ke isi %s (commit `%s`).\n\n' "$TITIK" "$(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+            BERUBAH=1
+          fi
+
+          WF=.github/workflows/build-all.yml
+          if git diff --quiet "$SHA" HEAD -- "$WF" kernel/ manager/ userspace/ksud/ uapi/; then
+            KODE_SAMA=1
+          else
+            KODE_SAMA=0
+          fi
+          {
+            printf '### 3. Workflow build & kode xxKSU lokal\n\n'
+            if [ "$KODE_SAMA" = 1 ]; then
+              printf 'Sama persis dengan di %s - build ulang akan menghasilkan kernel & Manager titik itu.\n' "$TITIK"
+            else
+              printf '**Berbeda** dari %s (`build-all.yml` atau kode `kernel/`/`manager/`/`ksud/` berubah).\n' "$TITIK"
+              printf 'Kalau ingin mengembalikan seluruhnya di PC:\n\n'
+              printf '```\ngit pull\ngit checkout %s -- %s kernel manager userspace/ksud uapi\ngit commit -m "rollback: kembali ke %s"\ngit push\n```\n' "$TITIK" "$WF" "$TITIK"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$BANGUN" = true ]; then
+            if [ "$KODE_SAMA" = 1 ]; then
+              gh workflow run build-all.yml --ref "$GITHUB_REF_NAME" -f mode=lengkap
+              printf '\nBuild ulang terpadu (`mode=lengkap`) dipanggil.\n' >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '\nBuild ulang **tidak** dipanggil karena workflow/kode xxKSU berbeda (lihat di atas).\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          if [ "$BERUBAH" = 1 ]; then
+            gh workflow run pin-watch.yml --ref "$GITHUB_REF_NAME" || true
+          fi

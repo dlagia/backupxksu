@@ -1,0 +1,3260 @@
+# ============================================================
+# Workflow Terpadu: Bangun Kernel Rosemary & xxKSU Manager (All-in-One)
+# Repo: dlagia/backupxksu (cabang utama: final)
+#
+# Menyatukan build kernel Xiaomi Rosemary (Redmi Note 10S / MT6785, Linux
+# 4.14.357 LTS OpenELA, uname 4.14.186-perf) dan build Manager APK arm64-v8a
+# non-GKI + ksud dalam SATU pipeline paralel dan SATU GitHub Release terpadu:
+#
+#   1. gerbang        : pilih cerdas apa yang perlu dibangun (kernel, manager,
+#                       atau keduanya) & pastikan aset rilis selalu lengkap.
+#   2. build-kernel   : xxKSU dari pohon repo ini ($GITHUB_SHA) + SUSFS v2.4.0
+#                       ala Najip (patch 4.14 JackA1ltman + glue parent-kernel +
+#                       lifecycle 0002 + perbaikan TIF_PROC_UMOUNTED + filter
+#                       tipe SELinux native bebas deteksi timing A-B Duck
+#                       Detector + perbaikan race boot while ksu_vfs_read_hook)
+#                       + NoMount PR #131 + nm CLI + BBR/fq + memori/CVE/blk +
+#                       verifikasi biner ARM64 (8 bukti pada Image.gz-dtb) + AK3.
+#   3. build-ksud +   : (paralel dengan build-kernel) kompilasi ksud aarch64 +
+#      build-manager +  Gradle assembleRelease + repack arm64-v8a non-GKI
+#      repack-manager   v2-only dummy.keystore (0x363 / 4359c171...) + gerbang
+#                       verifikasi APK Sig Block 42, ABI, package, UAPI v6.
+#   4. terbit-rilis   : terbitkan SATU rilis terpadu (build-YYYYMMDD-HHMMSS)
+#                       berisi .zip + .apk + ksud + SHA256SUMS.txt +
+#                       ringkasan-log.txt + banding log dengan titik-*.
+#   5. arsip          : arsipkan 6 pin eksternal non-clang ke rilis
+#                       arsip-sumber agar kebal jika upstream menghilang.
+# ============================================================
+name: Bangun Kernel & Manager (All-in-One)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Apa yang dibangun? otomatis = deteksi perubahan; lengkap = kernel + manager; kernel-saja / manager-saja = bangun satu sisi & wariskan sisi lain dari Latest'
+        required: true
+        type: choice
+        default: 'otomatis'
+        options:
+          - 'otomatis'
+          - 'lengkap'
+          - 'kernel-saja'
+          - 'manager-saja'
+  push:
+    branches: [ final ]
+    paths:
+      - 'pins.env'
+      - '.github/workflows/build-all.yml'
+      - '.github/workflows/ksud.yml'
+      - '.github/scripts/setup-rust-build.sh'
+      - 'repack_apk.py'
+      - 'kernel/**'
+      - 'manager/**'
+      - 'userspace/ksud/**'
+      - 'uapi/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-all-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================
+  # Job 1: Gerbang cerdas (menghindari build/rilis kembar dan menjamin
+  # setiap rilis terpadu selalu memiliki .zip kernel DAN .apk Manager).
+  # ============================================================
+  gerbang:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      lanjut: ${{ steps.nilai.outputs.lanjut }}
+      build_kernel: ${{ steps.nilai.outputs.build_kernel }}
+      build_manager: ${{ steps.nilai.outputs.build_manager }}
+      prev_tag: ${{ steps.nilai.outputs.prev_tag }}
+    steps:
+      - name: Tentukan sisi yang perlu dibangun
+        id: nilai
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PEMICU: ${{ github.event_name }}
+          MODE_IN: ${{ inputs.mode || 'otomatis' }}
+        run: |
+          set +e -uo pipefail
+
+          lanjut=1
+          build_kernel=1
+          build_manager=1
+          prev_tag=""
+          alasan="default aman - bangun kernel + manager"
+
+          # Baca rilis Latest (tag + daftar aset) dengan 1x ulang.
+          REL_JSON=""
+          LATEST_TAG=""
+          LATEST_ASSETS=""
+          for coba in 1 2; do
+            REL_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" 2>/dev/null || true)
+            LATEST_TAG=$(printf '%s' "$REL_JSON" | jq -r '.tag_name // empty' 2>/dev/null || true)
+            if [ -n "$LATEST_TAG" ]; then
+              LATEST_ASSETS=$(printf '%s' "$REL_JSON" | jq -r '.assets[]?.name' 2>/dev/null || true)
+              break
+            fi
+            if [ "$coba" = 1 ]; then sleep 5; fi
+          done
+          prev_tag="$LATEST_TAG"
+
+          HAS_ZIP=0; HAS_APK=0; HAS_KSUD=0
+          if printf '%s\n' "$LATEST_ASSETS" | grep -qE '^rosemary-.*\.zip$'; then HAS_ZIP=1; fi
+          if printf '%s\n' "$LATEST_ASSETS" | grep -qE '^KernelSU_v.*\.apk$'; then HAS_APK=1; fi
+          if printf '%s\n' "$LATEST_ASSETS" | grep -qxF 'ksud-aarch64-linux-android'; then HAS_KSUD=1; fi
+
+          # Hitung diff dari commit rilis Latest build-* (bila ada).
+          BASIS=""
+          if printf '%s' "$LATEST_TAG" | grep -qxE 'build-[0-9]{8}-[0-9]{6}'; then
+            for coba in 1 2; do
+              BASIS=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${LATEST_TAG}" --jq .sha 2>/dev/null || true)
+              if printf '%s' "$BASIS" | grep -qxE '[0-9a-f]{40}'; then break; fi
+              if [ "$coba" = 1 ]; then sleep 5; fi
+            done
+          fi
+
+          evaluasi_otomatis() {
+            build_kernel=1
+            build_manager=1
+            if ! printf '%s' "$BASIS" | grep -qxE '[0-9a-f]{40}'; then
+              alasan="belum ada rilis Latest build-* (terakhir: '${LATEST_TAG:-kosong}') - bangun lengkap"
+              return
+            fi
+            CMP=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BASIS}...${GITHUB_SHA}" 2>/dev/null || true)
+            ST=$(printf '%s' "$CMP" | jq -r '.status // empty' 2>/dev/null || true)
+            case "$ST" in
+              ahead|behind|identical|diverged) ;;
+              *) ST="" ;;
+            esac
+            if [ -z "$ST" ] || [ "$ST" = "behind" ] || [ "$ST" = "diverged" ]; then
+              alasan="compare terhadap ${LATEST_TAG} berstatus '${ST:-kosong}' - bangun lengkap"
+              return
+            fi
+            BERKAS=$(printf '%s' "$CMP" | jq -r '.files[]?.filename' 2>/dev/null || true)
+            N_BERKAS=$(printf '%s\n' "$BERKAS" | grep -c . || true)
+            if [ "${N_BERKAS:-0}" -ge 300 ]; then
+              alasan="daftar berkas terpotong di 300 oleh API - bangun lengkap"
+              return
+            fi
+
+            K_HIT=$(printf '%s\n' "$BERKAS" | grep -cE '^(kernel/|\.github/workflows/build-all\.yml$)' || true)
+            M_HIT=$(printf '%s\n' "$BERKAS" | grep -cE '^(manager/|userspace/ksud/|uapi/|Cargo\.(toml|lock)$|repack_apk\.py$|\.github/workflows/(build-all|ksud)\.yml$|\.github/scripts/setup-rust-build\.sh$)' || true)
+
+            # Periksa perubahan nilai 7 pin eksternal di pins.env (abaikan komentar).
+            ambil_pins() {
+              gh api "repos/${GITHUB_REPOSITORY}/contents/pins.env?ref=$1" --jq .content 2>/dev/null |
+                base64 -d 2>/dev/null | tr -d '\r' |
+                grep -E '^[A-Z0-9_]+=[0-9a-f]{40}$' | sort
+            }
+            PIN_LAMA=$(ambil_pins "$BASIS")
+            PIN_BARU=$(ambil_pins "$GITHUB_SHA")
+            N_BARU=$(printf '%s\n' "$PIN_BARU" | grep -c . || true)
+            PIN_BEDA=0
+            if [ "${N_BARU:-0}" -lt 7 ] || [ "$PIN_LAMA" != "$PIN_BARU" ]; then
+              PIN_BEDA=1
+            fi
+
+            build_kernel=0
+            build_manager=0
+            if [ "${K_HIT:-0}" -gt 0 ] || [ "$PIN_BEDA" = "1" ]; then build_kernel=1; fi
+            if [ "${M_HIT:-0}" -gt 0 ]; then build_manager=1; fi
+
+            if [ "$build_kernel" = "0" ] && [ "$build_manager" = "0" ]; then
+              if [ "$PEMICU" = "push" ]; then
+                lanjut=0
+                alasan="7 SHA pin, kode kernel, manager, ksud, dan build-all.yml identik dengan ${LATEST_TAG} (${BASIS:0:9}) - DILEWATI"
+              else
+                build_kernel=1
+                build_manager=1
+                alasan="pemicu manual tanpa perubahan diff - bangun lengkap"
+              fi
+            else
+              alasan="deteksi otomatis vs ${LATEST_TAG}: kernel=${build_kernel} (file=${K_HIT:-0}, pin_beda=${PIN_BEDA}), manager=${build_manager} (file=${M_HIT:-0})"
+            fi
+          }
+
+          if [ "$PEMICU" = "push" ]; then
+            evaluasi_otomatis
+          else
+            case "$MODE_IN" in
+              lengkap)
+                build_kernel=1; build_manager=1
+                alasan="pemicu manual mode=lengkap"
+                ;;
+              kernel-saja)
+                build_kernel=1; build_manager=0
+                alasan="pemicu manual mode=kernel-saja (wariskan Manager dari ${LATEST_TAG:-Latest})"
+                ;;
+              manager-saja)
+                build_kernel=0; build_manager=1
+                alasan="pemicu manual mode=manager-saja (wariskan Kernel dari ${LATEST_TAG:-Latest})"
+                ;;
+              *)
+                evaluasi_otomatis
+                ;;
+            esac
+          fi
+
+          # Jaring kelengkapan rilis terpadu: jangan pernah merilis tanpa .zip atau tanpa .apk+ksud.
+          if [ "$lanjut" = "1" ]; then
+            if [ "$build_kernel" = "0" ] && [ "$HAS_ZIP" != "1" ]; then
+              build_kernel=1
+              alasan="${alasan}; rilis ${LATEST_TAG:-Latest} belum punya zip kernel -> build_kernel dinaikkan ke 1"
+            fi
+            if [ "$build_manager" = "0" ] && { [ "$HAS_APK" != "1" ] || [ "$HAS_KSUD" != "1" ]; }; then
+              build_manager=1
+              alasan="${alasan}; rilis ${LATEST_TAG:-Latest} belum punya APK+ksud -> build_manager dinaikkan ke 1"
+            fi
+          fi
+
+          {
+            echo "lanjut=$lanjut"
+            echo "build_kernel=$build_kernel"
+            echo "build_manager=$build_manager"
+            echo "prev_tag=$prev_tag"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "[gerbang] lanjut=$lanjut build_kernel=$build_kernel build_manager=$build_manager prev_tag=$prev_tag"
+          echo "[gerbang] $alasan"
+          {
+            printf '## Gerbang Build Terpadu\n\n'
+            if [ "$lanjut" = "1" ]; then
+              printf -- '- **Status**: DIBANGUN (`kernel=%s`, `manager=%s`)\n' "$build_kernel" "$build_manager"
+              printf -- '- **Alasan**: %s\n' "$alasan"
+              printf -- '- **Basis rilis sebelumnya**: `%s` (zip=%s, apk=%s, ksud=%s)\n' "${prev_tag:-belum ada}" "$HAS_ZIP" "$HAS_APK" "$HAS_KSUD"
+            else
+              printf -- '- **Status**: DILEWATI - %s\n' "$alasan"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================
+  # Job 2: Build Kernel Xiaomi Rosemary (xxKSU lokal + SUSFS v2.4.0 + NoMount)
+  # ============================================================
+  build-kernel:
+    needs: gerbang
+    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_kernel != '0' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout pohon xxKSU repo ini (src-ksu)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src-ksu
+          fetch-depth: 1
+
+      - name: Muat pins.env (7 pin eksternal)
+        run: |
+          set -euo pipefail
+          test "$(git -C src-ksu rev-parse HEAD)" = "$GITHUB_SHA" || {
+            echo "ERROR: src-ksu HEAD tidak cocok GITHUB_SHA"
+            exit 1
+          }
+          tr -d '\r' < src-ksu/pins.env > /tmp/pins.env
+
+          if grep -nvE '^[[:space:]]*(#.*)?$|^[A-Z0-9_]+=[0-9a-f]{40}$' /tmp/pins.env; then
+            echo "ERROR: baris di atas tidak berbentuk NAMA=<40 hex huruf kecil>"
+            exit 1
+          fi
+
+          WAJIB="KERNEL_PIN SUSFS_PIN NAJIP_PIN
+                 NOMOUNT_PIN NOMOUNT_LOADER_PIN CLANG_PIN AK3_PIN"
+          for n in $WAJIB; do
+            N_BARIS="$(grep -cE "^${n}=[0-9a-f]{40}$" /tmp/pins.env || true)"
+            if [ "$N_BARIS" != "1" ]; then
+              echo "ERROR: $n muncul $N_BARIS kali di pins.env (wajib persis 1)"
+              exit 1
+            fi
+          done
+
+          : > /tmp/pins.export
+          for n in $WAJIB; do
+            grep -E "^${n}=[0-9a-f]{40}$" /tmp/pins.env >> /tmp/pins.export
+          done
+
+          if ASING="$(grep -E '^[A-Z0-9_]+=[0-9a-f]{40}$' /tmp/pins.env \
+                      | grep -vxF -f /tmp/pins.export)"; then
+            echo "CATATAN: baris pin di luar 7 nama wajib - tidak diekspor:"
+            printf '%s\n' "$ASING" | sed 's/^/  /'
+          fi
+
+          cat /tmp/pins.export >> "$GITHUB_ENV"
+          echo "== 7 pin eksternal yang dipakai build ini =="
+          sed 's/^/  /' /tmp/pins.export
+
+      - name: Pasang dependency build kernel
+        run: |
+          for i in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=5 update && \
+               sudo apt-get -o Acquire::Retries=5 install -y \
+                 --no-install-recommends \
+                 bc bison build-essential ccache cpio curl flex git kmod \
+                 libelf-dev libssl-dev zip zlib1g-dev xxd python3 \
+                 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+                 libc6-dev-arm64-cross; then
+              break
+            fi
+            if [ "$i" = 3 ]; then
+              echo "ERROR: apt gagal 3x berturut-turut."
+              exit 1
+            fi
+            echo "apt gagal (percobaan $i/3), ulang dalam 60 detik."
+            sleep 60
+          done
+
+      - name: Clone source kernel (dlagia/android_kernel_xiaomi_rosemary @ rosemary-13)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if git clone --depth=1 -b rosemary-13 \
+               https://github.com/dlagia/android_kernel_xiaomi_rosemary.git kernel; then
+            KERNEL_ACT="$(git -C kernel rev-parse HEAD)"
+            if [ "$KERNEL_ACT" != "$KERNEL_PIN" ]; then
+              echo "[!] HEAD rosemary-13 ($KERNEL_ACT) != pin ($KERNEL_PIN) - tarik langsung per-SHA"
+              git -C kernel fetch --depth=1 origin "$KERNEL_PIN" && git -C kernel checkout -q FETCH_HEAD || true
+              KERNEL_ACT="$(git -C kernel rev-parse HEAD)"
+            fi
+            test "$KERNEL_ACT" = "$KERNEL_PIN" || {
+              echo "ERROR: source kernel bukan commit pin ($KERNEL_PIN), aktual: $KERNEL_ACT"
+              exit 1
+            }
+          else
+            echo "[!] Clone kernel gagal - fallback ke arsip-sumber (kernel-${KERNEL_PIN:0:12}.tar.gz)"
+            rm -rf kernel
+            gh release download arsip-sumber --repo "$GH_REPO" \
+              --pattern "kernel-${KERNEL_PIN:0:12}.tar.gz" --dir /tmp --clobber
+            mkdir -p kernel
+            tar -xzf "/tmp/kernel-${KERNEL_PIN:0:12}.tar.gz" --strip-components=1 -C kernel
+            rm -f "/tmp/kernel-${KERNEL_PIN:0:12}.tar.gz"
+          fi
+          echo "KERNEL_SHA=${KERNEL_PIN:0:9}" >> "$GITHUB_ENV"
+          echo "OK: source kernel ter-pin di $KERNEL_PIN"
+
+      - name: Integrasikan xxKSU (pohon lokal repo ini + lifecycle 0002 Najip, di-PIN)
+        working-directory: kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          for p in KernelSU drivers/kernelsu; do
+            if [ -e "$p" ] || [ -L "$p" ]; then
+              echo "ERROR: $p sudah ada sebelum integrasi."
+              exit 1
+            fi
+          done
+
+          SISA=$(grep -rIlE 'ksu_handle_|CONFIG_KSU|[Ss][Uu][Ss][Ff][Ss]' \
+                   --include='*.c' --include='*.h' --include='Kconfig*' \
+                   --include='Makefile' --include='*defconfig' \
+                   --exclude-dir=.git . 2>/dev/null || true)
+          if [ -n "$SISA" ]; then
+            echo "ERROR: source kernel sudah berisi rujukan KSU/SUSFS sebelum integrasi:"
+            printf '%s\n' "$SISA" | sed 's/^/  /'
+            exit 1
+          fi
+          echo "OK: source kernel polos (nol ksu_handle_/CONFIG_KSU/susfs)"
+
+          # Integrasi langsung dari pohon repo lokal (dlagia/backupxksu @ GITHUB_SHA)
+          git clone -q "$GITHUB_WORKSPACE/src-ksu" KernelSU
+          git -C KernelSU checkout -q "$GITHUB_SHA"
+          ln -sf "../KernelSU/kernel" drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          KSU_HEAD="$(git -C KernelSU rev-parse HEAD)"
+          test "$KSU_HEAD" = "$GITHUB_SHA" || {
+            echo "ERROR: KernelSU HEAD ($KSU_HEAD) != GITHUB_SHA ($GITHUB_SHA)"
+            exit 1
+          }
+          if [ -n "$(git -C KernelSU status --porcelain)" ]; then
+            echo "ERROR: pohon KernelSU tidak bersih sesudah checkout"
+            exit 1
+          fi
+          echo "OK: xxKSU lokal terpasang di $KSU_HEAD, pohon bersih"
+
+          test -L drivers/kernelsu || { echo "ERROR: symlink drivers/kernelsu gagal"; exit 1; }
+          for f in Kconfig Makefile ksu.c hook/syscall_table_hook_arm64.c; do
+            test -s "drivers/kernelsu/$f" || { echo "ERROR: drivers/kernelsu/$f tidak ada"; exit 1; }
+          done
+          N_MK=$(grep -cxF 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile || true)
+          N_KC=$(grep -cxF 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || true)
+          if [ "$N_MK" != "1" ] || [ "$N_KC" != "1" ]; then
+            echo "ERROR: entri kernelsu di drivers/Makefile=$N_MK, drivers/Kconfig=$N_KC (wajib 1)"
+            exit 1
+          fi
+          echo "OK: symlink + drivers/Makefile + drivers/Kconfig"
+
+          for s in KSU KSU_TAMPER_SYSCALL_TABLE KSU_LSM_SECURITY_HOOKS; do
+            N=$(grep -cE "^config ${s}\$" drivers/kernelsu/Kconfig || true)
+            if [ "$N" != "1" ]; then
+              echo "ERROR: 'config $s' ketemu $N kali di Kconfig xxKSU (wajib 1)"
+              exit 1
+            fi
+          done
+          if grep -rIqi 'susfs' KernelSU/kernel; then
+            echo "ERROR: pohon xxKSU sudah menyebut susfs - audit ulang sebelum patch Najip"
+            grep -rIli 'susfs' KernelSU/kernel | head
+            exit 1
+          fi
+
+          # Hook lifecycle SUSFS 0002 Najip (fallback otomatis ke arsip-sumber bila perlu)
+          NAJIP_0002=/tmp/najip_0002.patch
+          if ! curl -fLSs --retry 3 \
+            "https://raw.githubusercontent.com/Najip/KernelSU_SUSFS_Samsung_SM-A325X/${NAJIP_PIN}/patches/kernelsu/0002-susfs-lifecycle-calls.patch" \
+            -o "$NAJIP_0002"; then
+            echo "[!] Upstream Najip tidak terjangkau - fallback ke arsip-sumber (najip-${NAJIP_PIN:0:12}.tar.gz)"
+            NAJIP_TGZ="/tmp/najip-${NAJIP_PIN:0:12}.tar.gz"
+            gh release download arsip-sumber --repo "$GH_REPO" \
+              --pattern "najip-${NAJIP_PIN:0:12}.tar.gz" --dir /tmp --clobber
+            test -s "$NAJIP_TGZ" || { echo "ERROR: arsip $NAJIP_TGZ tidak ada di arsip-sumber"; exit 1; }
+            tar -xzf "$NAJIP_TGZ" -O --wildcards '*/patches/kernelsu/0002-susfs-lifecycle-calls.patch' > "$NAJIP_0002"
+            rm -f "$NAJIP_TGZ"
+          fi
+          echo "c4f70fb4ef510bbf06e9fc215e64aababe751573f0b8c851d93881cd322990bf  $NAJIP_0002" | sha256sum -c -
+          patch -d KernelSU -p1 --no-backup-if-mismatch -F2 < "$NAJIP_0002"
+          rm -f "$NAJIP_0002"
+          if find KernelSU -name '*.rej' | grep -q .; then
+            echo "ERROR: patch 0002 Najip meninggalkan .rej:"
+            find KernelSU -name '*.rej'
+            exit 1
+          fi
+
+          python3 - <<'NAJIP_0002_CEK_PY'
+          import sys
+          K = "KernelSU/kernel/"
+          def rd(p):
+              return open(K + p, encoding='utf-8').read()
+          def ifd(x):
+              return "#ifdef CONFIG_KSU_SUSFS\n" + x + "#endif\n"
+          CEK = [
+              ("ksu.c", '#include "kernel_includes.h"\n' + ifd("#include <linux/xxksu_parent_bridge.h>\n")),
+              ("hook/setuid_hook.c", "\tif (unlikely(!!old_uid))\n\t\treturn;\n\n" + ifd("\txxksu_parent_reset_task();\n")),
+              ("hook/setuid_hook.c", "\t\tgoto kill_seccomp;\n\n" + ifd("\txxksu_parent_deny_task();\n") + "\t// Handle kernel umount\n\tksu_handle_umount(new, old);\n"),
+              ("feature/kernel_umount.c", "\trevert_creds(saved);\n" + ifd("\txxksu_parent_finish_umount();\n")),
+              ("policy/app_profile.c", "\tcommit_creds(cred);\n" + ifd("\txxksu_parent_reset_task();\n")),
+              ("runtime/boot_event.c", "\tksu_load_allow_list();\n" + ifd("\txxksu_parent_post_fs_data();\n")),
+              ("manager/throne_tracker.c", "\tthrone_tracker_fn(prune_only);\n" + ifd("\txxksu_parent_packages_changed();\n")),
+          ]
+          for p, blk in CEK:
+              n = rd(p).count(blk)
+              if n != 1:
+                  sys.exit(f"ERROR: 0002 Najip: blok di {p} ketemu {n}x (harus 1):\n{blk}")
+          total = sum(rd(p).count("xxksu_parent_") for p in sorted({p for p, _ in CEK}))
+          if total != 7:
+              sys.exit(f"ERROR: 0002 Najip: {total} rujukan xxksu_parent_ (harus 7)")
+
+          # Perbaikan TIF_PROC_UMOUNTED untuk setup NoMount tanpa metamodule overlayfs
+          p = K + "feature/kernel_umount.c"
+          s = open(p, encoding='utf-8').read()
+          old1 = ("\tif (!ksu_kernel_umount_enabled)\n\t\treturn 0;\n\n"
+                  "\t// if there isn't any module mounted, just ignore it!\n"
+                  "\tif (!ksu_module_mounted)\n\t\treturn 0;\n")
+          new1 = ("#ifdef CONFIG_KSU_SUSFS\n"
+                  "\tbool do_kernel_umount = ksu_kernel_umount_enabled && ksu_module_mounted;\n"
+                  "#else\n" + old1 + "#endif\n")
+          old2 = ('\t\tpr_info("handle umount ignore non zygote child: %d\\n", current->pid);\n'
+                  "\t\treturn 0;\n\t}\n")
+          new2 = old2 + ifd("\tif (!do_kernel_umount) {\n"
+                            "\t\txxksu_parent_finish_umount();\n"
+                            "\t\treturn 0;\n\t}\n")
+          for o in (old1, old2):
+              if s.count(o) != 1:
+                  sys.exit(f"ERROR: kernel_umount.c anchor ketemu {s.count(o)}x (harus 1):\n{o}")
+          s = s.replace(old1, new1, 1).replace(old2, new2, 1)
+          if s.count("xxksu_parent_finish_umount();") != 2 or s.count("do_kernel_umount") != 2:
+              sys.exit("ERROR: perbaikan TIF_PROC_UMOUNTED kernel_umount.c tidak lengkap")
+          open(p, 'w', encoding='utf-8').write(s)
+          print("OK: 0002 Najip terverifikasi (7 rujukan di 6 berkas) + perbaikan TIF_PROC_UMOUNTED")
+          NAJIP_0002_CEK_PY
+
+          N_LIFE=$(git -C KernelSU diff --name-only | wc -l)
+          test "$N_LIFE" = "6" || {
+            echo "ERROR: lifecycle xxKSU diharapkan menyentuh 6 berkas, aktual $N_LIFE"
+            git -C KernelSU diff --stat
+            exit 1
+          }
+          echo "NAJIP_SHA=${NAJIP_PIN:0:9}" >> "$GITHUB_ENV"
+
+          KSU_VER=$(grep -oE 'DKSU_VERSION=[0-9]+' KernelSU/kernel/Makefile | head -1 | cut -d= -f2)
+          printf '%s' "$KSU_VER" | grep -qE '^[0-9]{5}$' || {
+            echo "ERROR: KSU_VERSION tak terbaca dari KernelSU/kernel/Makefile"
+            exit 1
+          }
+          echo "== manager yang dikenali kernel ini =="
+          grep -E '^KSU_(PACKAGE_NAME|EXPECTED_SIZE|EXPECTED_HASH) :=' KernelSU/kernel/Makefile
+          N_MGR=$(grep -cE '^KSU_(PACKAGE_NAME|EXPECTED_SIZE|EXPECTED_HASH) :=' KernelSU/kernel/Makefile || true)
+          test "$N_MGR" = "3" || { echo "ERROR: identitas manager di Makefile xxKSU tak terbaca ($N_MGR/3)"; exit 1; }
+
+          echo "KSU_SHA=${KSU_HEAD:0:9}" >> "$GITHUB_ENV"
+          echo "KSU_VER=$KSU_VER" >> "$GITHUB_ENV"
+          echo "Integrasi xxKSU lokal ($KSU_HEAD, KSU_VERSION $KSU_VER): SUKSES"
+
+      - name: Integrasikan SUSFS v2.4.0 ala Najip (Jack 4.14 patch + glue xxKSU + SELinux timing fix)
+        working-directory: kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          PATCH_RAW=/tmp/susfs_414_raw.patch
+          PATCH_CLEAN=/tmp/susfs_414_clean.patch
+          if ! curl -fLSs --retry 3 \
+            "https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/${SUSFS_PIN}/Patches/Patch/susfs_patch_to_4.14.patch" \
+            -o "$PATCH_RAW"; then
+            echo "[!] Upstream SUSFS tidak terjangkau - fallback ke arsip-sumber (susfs-${SUSFS_PIN:0:12}.tar.gz)"
+            SUSFS_TGZ="/tmp/susfs-${SUSFS_PIN:0:12}.tar.gz"
+            gh release download arsip-sumber --repo "$GH_REPO" \
+              --pattern "susfs-${SUSFS_PIN:0:12}.tar.gz" --dir /tmp --clobber
+            tar -xzf "$SUSFS_TGZ" -O --wildcards '*/Patches/Patch/susfs_patch_to_4.14.patch' > "$PATCH_RAW"
+            rm -f "$SUSFS_TGZ"
+          fi
+          test -s "$PATCH_RAW" || { echo "ERROR: patch SUSFS 4.14 kosong"; exit 1; }
+
+          awk '
+            /^diff --git / { skip = ($3 ~ /^a\/\.git\// || $4 ~ /^b\/\.git\//) }
+            !skip { print }
+          ' "$PATCH_RAW" | sed -E 's/^\+\+([^+])/+\1/' > "$PATCH_CLEAN"
+          if grep -qE '^\+\+[^+]' "$PATCH_CLEAN"; then
+            echo "ERROR: masih ada sisa baris ++ di patch SUSFS sesudah sanitasi"
+            exit 1
+          fi
+
+          find . -path './.git' -prune -o -path './patch_rejects' -prune -o -name '*.rej' -printf '%P\n' \
+            | LC_ALL=C sort > /tmp/rej_before.txt
+
+          PATCH_RC=0
+          patch -p1 --no-backup-if-mismatch < "$PATCH_CLEAN" > /tmp/susfs_patch.log 2>&1 || PATCH_RC=$?
+          cat /tmp/susfs_patch.log
+          rm -f "$PATCH_RAW" "$PATCH_CLEAN"
+
+          find . -path './.git' -prune -o -path './patch_rejects' -prune -o -name '*.rej' -printf '%P\n' \
+            | LC_ALL=C sort > /tmp/rej_after.txt
+
+          mkdir -p patch_rejects
+          UNEXPECTED=""
+          while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            if [ "$rel" = "fs/proc/task_mmu.c.rej" ]; then
+              mkdir -p "patch_rejects/$(dirname "$rel")"
+              mv "$rel" "patch_rejects/$rel"
+            else
+              UNEXPECTED="${UNEXPECTED}${rel}"$'\n'
+            fi
+          done < <(comm -13 /tmp/rej_before.txt /tmp/rej_after.txt)
+          rm -f /tmp/rej_before.txt /tmp/rej_after.txt
+
+          if [ -n "$UNEXPECTED" ]; then
+            echo "ERROR: ada reject SUSFS di file yang belum ditangani:"
+            printf '%s' "$UNEXPECTED" | sed 's/^/  - /'
+            exit 1
+          fi
+          if [ "$PATCH_RC" != "0" ] && [ ! -f patch_rejects/fs/proc/task_mmu.c.rej ]; then
+            echo "ERROR: patch keluar $PATCH_RC tanpa reject task_mmu.c.rej"
+            exit 1
+          fi
+          echo "OK: patch SUSFS 4.14 diterapkan (audit reject bersih)"
+
+          # ---- Fixer 1: fs/proc/task_mmu.c ----
+          python3 - <<'FIX_TASK_MMU_PY'
+          import re, sys
+
+          PATH = "fs/proc/task_mmu.c"
+          INC = ("#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+                 "#include <linux/susfs_def.h>\n"
+                 "#endif\n")
+          GUARD = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                   "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                   "\t\treturn 0;\n"
+                   "#endif\n")
+
+          s = open(PATH, encoding='utf-8', errors='surrogateescape').read()
+          if "susfs_def.h" not in s:
+              anchor = "#include <linux/mm_inline.h>\n"
+              if s.count(anchor) != 1:
+                  sys.exit("task_mmu: anchor mm_inline.h ketemu %d kali (harus 1)" % s.count(anchor))
+              s = s.replace(anchor, anchor + INC, 1)
+              print("task_mmu: include susfs_def.h ditambahkan")
+
+          misplaced = re.compile(
+              r'\n#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
+              r'\tif \(vma->vm_file && SUSFS_IS_INODE_SUS_MAP\(file_inode\(vma->vm_file\)\)\)\n'
+              r'\t\treturn 0;\n'
+              r'#endif\n\n(\tsmaps_walk\.private = mss;\n)')
+          n = len(misplaced.findall(s))
+          if n == 1:
+              s = misplaced.sub(lambda m: "\n" + m.group(1), s)
+              print("task_mmu: guard SUS_MAP salah tempat di smap_gather_stats() dihapus")
+          elif n > 1:
+              sys.exit("task_mmu: guard salah tempat ketemu %d kali" % n)
+
+          if not re.search(r'static int show_smap\(struct seq_file \*m, void \*v\)\n\{\n[^}]*?SUSFS_IS_INODE_SUS_MAP', s):
+              anchor = ("static int show_smap(struct seq_file *m, void *v)\n"
+                        "{\n"
+                        "\tstruct vm_area_struct *vma = v;\n"
+                        "\tstruct mem_size_stats mss;\n\n")
+              if s.count(anchor) != 1:
+                  sys.exit("task_mmu: anchor show_smap() ketemu %d kali (harus 1)" % s.count(anchor))
+              s = s.replace(anchor, anchor + GUARD + "\n", 1)
+              print("task_mmu: guard SUS_MAP dipasang di show_smap()")
+
+          open(PATH, 'w', encoding='utf-8', errors='surrogateescape').write(s)
+
+          s = open(PATH, encoding='utf-8', errors='surrogateescape').read()
+          if "susfs_def.h" not in s:
+              sys.exit("task_mmu: include susfs_def.h hilang")
+          b = s.find("static void smap_gather_stats(")
+          e = s.find("/* Show the contents common for smaps")
+          if b < 0 or e <= b:
+              sys.exit("task_mmu: urutan smap_gather_stats() tidak valid (b=%d, e=%d)" % (b, e))
+          if "return 0;" in s[b:e]:
+              sys.exit("task_mmu: masih ada 'return 0;' di smap_gather_stats()")
+          print("task_mmu: OK")
+          FIX_TASK_MMU_PY
+
+          # ---- Fixer 2: perbaikan bug SUSFS 4.14 ----
+          python3 - <<'FIX_SUSFS_414_PY'
+          import re, sys
+
+          def rw(path, fn):
+              with open(path, encoding='utf-8', errors='surrogateescape') as f:
+                  s = f.read()
+              out = fn(s)
+              if out is not None:
+                  with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                      f.write(out)
+
+          def need(s, txt, path, label, n=1):
+              c = s.count(txt)
+              if c != n:
+                  sys.exit("susfs-fix: anchor '%s' ketemu %d kali (harus %d) di %s" % (label, c, n, path))
+
+          MNT_PAT = r'^[ \t]*stat->mnt_id = real_mount\(path->mnt\)->mnt_id;\n'
+          def fix_stat(s):
+              changed = False
+              n = len(re.findall(MNT_PAT, s, re.M))
+              if n == 2:
+                  s = re.sub(MNT_PAT, '', s, flags=re.M)
+                  changed = True
+              elif n != 0:
+                  sys.exit("susfs-fix: assignment stat->mnt_id aktif %d kali (harus 0/2)" % n)
+              if "#include <linux/susfs_def.h>" not in s:
+                  anc = "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\nextern bool susfs_is_inode_sus_kstat("
+                  need(s, anc, 'fs/stat.c', 'ifdef CONFIG_KSU_SUSFS_SUS_KSTAT + extern')
+                  s = s.replace(anc, "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\nextern bool susfs_is_inode_sus_kstat(", 1)
+                  print("stat.c: #include <linux/susfs_def.h> ditambahkan")
+                  changed = True
+              fuse_bad = (
+                  "\t\t\tif (!is_fuse) {\n"
+                  "\t\t\t\t// stat->mnt_id = real_mount(path->mnt)->mnt_id;\n"
+                  "\t\t\t\t// only for 5.10 kernel\n"
+                  "\t\t\t\tstat->result_mask |= STATX_SUS_KSTAT;\n"
+                  "\t\t\t}\n"
+                  "\t\t\t// stat->mnt_id = real_mount(path->mnt)->mnt_id;\n"
+                  "\t\t\t// only for 5.10 kernel\n"
+                  "\t\t\tstat->result_mask |= STATX_SUS_KSTAT_FUSE;\n"
+              )
+              fuse_ok = (
+                  "\t\t\tif (!is_fuse) {\n"
+                  "\t\t\t\t// stat->mnt_id = real_mount(path->mnt)->mnt_id;\n"
+                  "\t\t\t\t// only for 5.10 kernel\n"
+                  "\t\t\t\tstat->result_mask |= STATX_SUS_KSTAT;\n"
+                  "\t\t\t} else {\n"
+                  "\t\t\t\t// stat->mnt_id = real_mount(path->mnt)->mnt_id;\n"
+                  "\t\t\t\t// only for 5.10 kernel\n"
+                  "\t\t\t\tstat->result_mask |= STATX_SUS_KSTAT_FUSE;\n"
+                  "\t\t\t}\n"
+              )
+              if fuse_ok not in s:
+                  need(s, fuse_bad, 'fs/stat.c', 'missing else STATX_SUS_KSTAT_FUSE')
+                  s = s.replace(fuse_bad, fuse_ok, 1)
+                  print("stat.c: tambah else sebelum STATX_SUS_KSTAT_FUSE")
+                  changed = True
+              mask_bad = (
+                  "\tif (inode->i_op->getattr)\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+                  "\t{\n"
+                  "\t\tint err = inode->i_op->getattr(path, stat, request_mask,\n"
+                  "\t\t\t\t\t    query_flags);\n"
+                  "\t\tif (!err) {\n"
+                  "\t\t\tif (stat->result_mask & STATX_SUS_KSTAT) {\n"
+                  "\t\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n"
+                  "\t\t\t\treturn err;\n"
+                  "\t\t\t}\n"
+                  "\t\t\tif (stat->result_mask & STATX_SUS_KSTAT_FUSE) {\n"
+                  "\t\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\t\treturn err;\n"
+                  "\t\t\t}\n"
+                  "\t\t}\n"
+                  "\t\treturn err;\n"
+                  "\t}\n"
+                  "\tif (stat->result_mask & STATX_SUS_KSTAT) {\n"
+                  "\t\tgeneric_fillattr(inode, stat);\n"
+                  "\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n"
+                  "\t\treturn 0;\n"
+                  "\t}\n"
+                  "\tif (stat->result_mask & STATX_SUS_KSTAT_FUSE) {\n"
+                  "\t\tgeneric_fillattr(inode, stat);\n"
+                  "\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\treturn 0;\n"
+                  "\t}\n"
+              )
+              mask_ok = (
+                  "\tif (inode->i_op->getattr)\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+                  "\t{\n"
+                  "\t\tint err = inode->i_op->getattr(path, stat, request_mask,\n"
+                  "\t\t\t\t\t    query_flags);\n"
+                  "\t\tu32 susfs_mask = stat->result_mask & (STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\tstat->result_mask &= ~(STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\tif (!err) {\n"
+                  "\t\t\tif (susfs_mask & STATX_SUS_KSTAT) {\n"
+                  "\t\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n"
+                  "\t\t\t\treturn err;\n"
+                  "\t\t\t}\n"
+                  "\t\t\tif (susfs_mask & STATX_SUS_KSTAT_FUSE) {\n"
+                  "\t\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\t\t\treturn err;\n"
+                  "\t\t\t}\n"
+                  "\t\t}\n"
+                  "\t\treturn err;\n"
+                  "\t}\n"
+                  "\tif (stat->result_mask & STATX_SUS_KSTAT) {\n"
+                  "\t\tstat->result_mask &= ~(STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\tgeneric_fillattr(inode, stat);\n"
+                  "\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n"
+                  "\t\treturn 0;\n"
+                  "\t}\n"
+                  "\tif (stat->result_mask & STATX_SUS_KSTAT_FUSE) {\n"
+                  "\t\tstat->result_mask &= ~(STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\tgeneric_fillattr(inode, stat);\n"
+                  "\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n"
+                  "\t\treturn 0;\n"
+                  "\t}\n"
+              )
+              if mask_ok not in s:
+                  need(s, mask_bad, 'fs/stat.c', 'vfs_getattr_nosec STATX_SUS_KSTAT mask leak')
+                  s = s.replace(mask_bad, mask_ok, 1)
+                  print("stat.c: bersihkan bit internal STATX_SUS_KSTAT* dari stat->result_mask")
+                  changed = True
+              return s if changed else None
+
+          STATFS_ANCHOR = "static int susfs_statfs_by_dentry("
+          STATFS_DECL = ("extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);\n"
+                         "extern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, bool *is_fuse);\n")
+          def fix_statfs(s):
+              i_decl = s.find("extern int susfs_sus_kstat_spoof_vfs_statfs")
+              i_use = s.find(STATFS_ANCHOR)
+              if i_use < 0:
+                  sys.exit("susfs-fix: susfs_statfs_by_dentry() tidak ketemu di fs/statfs.c")
+              if 0 <= i_decl < i_use:
+                  return None
+              need(s, STATFS_ANCHOR, 'fs/statfs.c', STATFS_ANCHOR)
+              return s.replace(STATFS_ANCHOR, STATFS_DECL + STATFS_ANCHOR, 1)
+
+          CALL_BAD = "susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry);\n"
+          CALL_OK = "susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry, false);\n"
+          def fix_susfs(s):
+              changed = False
+              if "#include <linux/security.h>\n" not in s:
+                  need(s, "#include <linux/fs.h>\n", 'fs/susfs.c', '#include <linux/fs.h>')
+                  s = s.replace("#include <linux/fs.h>\n", "#include <linux/fs.h>\n#include <linux/security.h>\n", 1)
+                  changed = True
+              if CALL_BAD in s:
+                  need(s, CALL_BAD, 'fs/susfs.c', 'susfs_mark_inode_sus_kstat 2-arg')
+                  s = s.replace(CALL_BAD, CALL_OK, 1)
+                  changed = True
+              rl_pat = re.compile(r'^(#else\n#define SUSFS_LOGI\(fmt, \.\.\.\)[ \t]*\n'
+                                  r'#define SUSFS_LOGE\(fmt, \.\.\.\)[ \t]*\n)(#endif\n)', re.M)
+              n_rl = len(rl_pat.findall(s))
+              if n_rl == 1:
+                  s = rl_pat.sub(lambda m: m.group(1) + "#define SUSFS_LOGI_RL(fmt, ...)\n"
+                                 "#define SUSFS_LOGE_RL(fmt, ...)\n" + m.group(2), s, count=1)
+                  print("susfs.c: SUSFS_LOGI_RL/SUSFS_LOGE_RL kosong ditambahkan")
+                  changed = True
+              elif s.count("#define SUSFS_LOGI_RL(") != 2:
+                  sys.exit("susfs-fix: blok #else SUSFS_LOGI/LOGE ketemu %d kali (harus 1)" % n_rl)
+              kfr_bad = "\tsynchronize_rcu();\n\tkfree_rcu(old_bitmap, rcu);\n"
+              kfr_ok = "\tsynchronize_rcu();\n\tif (old_bitmap)\n\t\tkfree_rcu(old_bitmap, rcu);\n"
+              n_kfr = s.count(kfr_bad)
+              if n_kfr > 0:
+                  s = s.replace(kfr_bad, kfr_ok)
+                  print(f"susfs.c: {n_kfr} panggilan kfree_rcu(old_bitmap, rcu) dijaga if (old_bitmap)")
+                  changed = True
+              return s if changed else None
+
+          def fix_avc_leak(s):
+              changed = False
+              sid_old = "\t\tif (unlikely(tsid == susfs_ksu_sid)) {\n"
+              sid_new = "\t\tif (unlikely(susfs_ksu_sid && tsid == susfs_ksu_sid)) {\n"
+              if sid_new not in s and sid_old in s:
+                  need(s, sid_old, 'security/selinux/avc.c', 'avc susfs_ksu_sid guard')
+                  s = s.replace(sid_old, sid_new, 1)
+                  print("avc.c: jaga susfs_ksu_sid != 0 sebelum banding tsid")
+                  changed = True
+              old = (
+                  "\t\t\telse\n"
+                  '\t\t\t\taudit_log_format(ab, " tcontext=%s", "u:r:priv_app:s0:c512,c768");\n'
+                  "\t\t\tgoto bypass_orig_flow;\n"
+              )
+              new = (
+                  "\t\t\telse {\n"
+                  '\t\t\t\taudit_log_format(ab, " tcontext=%s", "u:r:priv_app:s0:c512,c768");\n'
+                  "\t\t\t\tkfree(scontext);\n"
+                  "\t\t\t}\n"
+                  "\t\t\tgoto bypass_orig_flow;\n"
+              )
+              if new not in s and old in s:
+                  need(s, old, 'security/selinux/avc.c', 'avc spoof bypass_orig_flow')
+                  print("avc.c: tambah kfree(scontext) sebelum bypass_orig_flow")
+                  s = s.replace(old, new, 1)
+                  changed = True
+              return s if changed else None
+
+          FD_OLD = "\t\tgoto orig_flow;\n\t}\norig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+          FD_NEW = "\t\tgoto orig_flow;\n\t\t}\n\t}\norig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+          def fix_fd(s):
+              if FD_NEW in s:
+                  return None
+              need(s, FD_OLD, 'fs/proc/fd.c', 'goto orig_flow')
+              return s.replace(FD_OLD, FD_NEW, 1)
+
+          SUPER_OLD = ("\t\t\tdev = ida_simple_get(&unnamed_dev_ida, DEFAULT_KSU_MNT_MINOR_DEV,\n"
+                       "\t\t\t\t\t     (1 << MINORBITS), GFP_ATOMIC);\n")
+          SUPER_NEW = ("\t\t\tspin_lock(&unnamed_dev_lock);\n" + SUPER_OLD +
+                       "\t\t\tspin_unlock(&unnamed_dev_lock);\n")
+          def fix_super_ida(s):
+              if SUPER_NEW in s or "ida_simple_get(&unnamed_dev_ida" not in s:
+                  return None
+              need(s, SUPER_OLD, 'fs/super.c', 'ida_simple_get unnamed_dev_ida')
+              print("super.c: ida_simple_get(&unnamed_dev_ida) dibungkus unnamed_dev_lock")
+              return s.replace(SUPER_OLD, SUPER_NEW, 1)
+
+          NS_OLD = "\t\tres = ida_simple_get(&mnt_id_ida, DEFAULT_KSU_MNT_ID, 0, GFP_KERNEL);\n"
+          NS_NEW = ("\t\tdo {\n"
+                    "\t\t\tif (!ida_pre_get(&mnt_id_ida, GFP_KERNEL)) {\n"
+                    "\t\t\t\tres = -ENOMEM;\n"
+                    "\t\t\t\tgoto out_free_cache;\n"
+                    "\t\t\t}\n"
+                    "\t\t\tspin_lock(&mnt_id_lock);\n"
+                    "\t\t\tres = ida_get_new_above(&mnt_id_ida, DEFAULT_KSU_MNT_ID, &mnt->mnt_id);\n"
+                    "\t\t\tspin_unlock(&mnt_id_lock);\n"
+                    "\t\t} while (res == -EAGAIN);\n"
+                    "\t\tif (res < 0)\n"
+                    "\t\t\tgoto out_free_cache;\n"
+                    "\t\tres = mnt->mnt_id;\n")
+          def fix_namespace_ida(s):
+              if "ida_get_new_above(&mnt_id_ida, DEFAULT_KSU_MNT_ID" in s or "ida_simple_get(&mnt_id_ida" not in s:
+                  return None
+              need(s, NS_OLD, 'fs/namespace.c', 'ida_simple_get mnt_id_ida')
+              print("namespace.c: mnt_id ksu memakai ida_pre_get+ida_get_new_above di bawah mnt_id_lock")
+              return s.replace(NS_OLD, NS_NEW, 1)
+
+          rw('fs/stat.c', fix_stat)
+          rw('fs/statfs.c', fix_statfs)
+          rw('fs/susfs.c', fix_susfs)
+          rw('fs/proc/fd.c', fix_fd)
+          rw('fs/super.c', fix_super_ida)
+          rw('fs/namespace.c', fix_namespace_ida)
+          rw('security/selinux/avc.c', fix_avc_leak)
+
+          def rd(p):
+              return open(p, encoding='utf-8', errors='surrogateescape').read()
+
+          err = []
+          st = rd('fs/stat.c')
+          if re.search(MNT_PAT, st, re.M): err.append("fs/stat.c masih punya stat->mnt_id aktif")
+          if re.search(r'^\+', st, re.M): err.append("fs/stat.c masih punya baris '+'")
+          if '#include <linux/susfs_def.h>' not in st: err.append("fs/stat.c tanpa <linux/susfs_def.h>")
+          if 'stat->result_mask &= ~(STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);' not in st: err.append("fs/stat.c belum bersihkan STATX_SUS_KSTAT*")
+          if st.count('{') != st.count('}'): err.append("fs/stat.c brace tidak seimbang")
+          sf = rd('fs/statfs.c')
+          i_decl, i_use = sf.find('extern int susfs_sus_kstat_spoof_vfs_statfs'), sf.find(STATFS_ANCHOR)
+          if i_use < 0 or not (0 <= i_decl < i_use): err.append("fs/statfs.c extern salah posisi")
+          su = rd('fs/susfs.c')
+          if '#include <linux/security.h>' not in su: err.append("fs/susfs.c tanpa <linux/security.h>")
+          if CALL_BAD in su: err.append("fs/susfs.c call 2-argumen")
+          for _m in ('SUSFS_LOGI_RL', 'SUSFS_LOGE_RL'):
+              if su.count('#define %s(' % _m) != 2:
+                  err.append(f"fs/susfs.c {_m} tidak terdefinisi di kedua cabang ENABLE_LOG")
+          if "\tsynchronize_rcu();\n\tkfree_rcu(old_bitmap, rcu);\n" in su:
+              err.append("fs/susfs.c masih ada kfree_rcu(old_bitmap, rcu) tanpa if (old_bitmap)")
+          fd = rd('fs/proc/fd.c')
+          if fd.count('{') != fd.count('}'): err.append("fs/proc/fd.c brace tidak seimbang")
+          sp = rd('fs/super.c')
+          if 'ida_simple_get(&unnamed_dev_ida' in sp and SUPER_NEW not in sp: err.append("fs/super.c ida race")
+          if sp.count('spin_lock(&unnamed_dev_lock);') != sp.count('spin_unlock(&unnamed_dev_lock);'): err.append("fs/super.c lock tak seimbang")
+          ns = rd('fs/namespace.c')
+          if 'ida_simple_get(&mnt_id_ida' in ns: err.append("fs/namespace.c ida race")
+          if ns.count('spin_lock(&mnt_id_lock);') != ns.count('spin_unlock(&mnt_id_lock);'): err.append("fs/namespace.c lock tak seimbang")
+          avc = rd('security/selinux/avc.c')
+          if 'susfs_ksu_sid && tsid == susfs_ksu_sid' not in avc: err.append("security/selinux/avc.c tanpa guard susfs_ksu_sid != 0")
+          for _p, _t in (('fs/super.c', sp), ('fs/namespace.c', ns), ('security/selinux/avc.c', avc)):
+              if _t.count('{') != _t.count('}'): err.append(f"{_p} brace tidak seimbang")
+          if err:
+              sys.exit("susfs-fix GAGAL: " + "; ".join(err))
+          print("susfs-fix: OK, 7 file SUSFS diverifikasi")
+          FIX_SUSFS_414_PY
+
+          # ---- Tulis glue parent-kernel xxKSU <-> SUSFS v2.4.0 ----
+          cat > include/linux/xxksu_parent_bridge.h <<'XXKSU_BRIDGE_H'
+          /* SPDX-License-Identifier: GPL-2.0 */
+          #ifndef _LINUX_XXKSU_PARENT_BRIDGE_H
+          #define _LINUX_XXKSU_PARENT_BRIDGE_H
+
+          #include <linux/compiler.h>
+          #include <linux/types.h>
+
+          void xxksu_parent_reset_task(void);
+          void xxksu_parent_deny_task(void);
+          void xxksu_parent_finish_umount(void);
+          void xxksu_parent_post_fs_data(void);
+          void xxksu_parent_packages_changed(void);
+          extern bool xxksu_selinux_hide_enabled;
+          void xxksu_parent_set_selinux_hide(bool enable);
+          bool susfs_is_current_ksu_domain(void);
+          void susfs_cache_selinux_sids(void);
+          int susfs_ksu_handle_cmd(unsigned int cmd, void __user **arg);
+
+          #endif /* _LINUX_XXKSU_PARENT_BRIDGE_H */
+          XXKSU_BRIDGE_H
+
+          cat > fs/Kconfig.susfs <<'KCONFIG_SUSFS'
+          # SPDX-License-Identifier: GPL-2.0
+          menu "SUSFS (parent-kernel options for xxKSU)"
+          	depends on KSU
+
+          config KSU_SUSFS
+          	bool "SUSFS"
+          	depends on KSU = y && THREAD_INFO_IN_TASK && 64BIT
+          	default y
+
+          config KSU_SUSFS_SUS_PATH
+          	bool "Hide suspicious paths"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SUS_MOUNT
+          	bool "Hide suspicious mounts"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SUS_KSTAT
+          	bool "Spoof suspicious kstat"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SPOOF_UNAME
+          	bool "Spoof uname"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_ENABLE_LOG
+          	bool "Log SUSFS messages to the kernel log"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+          	bool "Hide ksu and susfs symbols from /proc/kallsyms"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          	bool "Spoof /proc/cmdline"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_OPEN_REDIRECT
+          	bool "Redirect opens of a path to another path"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SUS_MAP
+          	bool "Hide mapped files from /proc/<pid>/maps"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_PRIORITY_UID_FILTER
+          	bool "Priority UID filter (getpriority/ioprio hiding)"
+          	depends on KSU_SUSFS
+          	default y
+
+          endmenu
+          KCONFIG_SUSFS
+
+          cat > fs/susfs_ksu_glue.c <<'SUSFS_KSU_GLUE_C'
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * Parent-kernel glue connecting SUSFS v2.4.0 (JackA1ltman 4.14 patch)
+           * with xxKSU (dlagia/backupxksu, syscall-table + LSM hook mode).
+           */
+          #include <linux/cache.h>
+          #include <linux/compiler.h>
+          #include <linux/init.h>
+          #include <linux/security.h>
+          #include <linux/types.h>
+          #include <linux/susfs.h>
+          #include <linux/susfs_def.h>
+          #include <linux/xxksu_parent_bridge.h>
+
+          #ifdef CONFIG_KSU_SUSFS
+
+          extern bool is_ksu_domain(void);
+
+          u32 susfs_ksu_sid __read_mostly;
+          u32 susfs_priv_app_sid __read_mostly;
+
+          bool susfs_is_current_ksu_domain(void)
+          {
+          	return is_ksu_domain();
+          }
+
+          void susfs_cache_selinux_sids(void)
+          {
+          	u32 sid = 0;
+
+          	if (!security_secctx_to_secid("u:r:ksu:s0",
+          				      sizeof("u:r:ksu:s0") - 1, &sid))
+          		susfs_ksu_sid = sid;
+
+          	sid = 0;
+          	if (!security_secctx_to_secid("u:r:priv_app:s0:c512,c768",
+          				      sizeof("u:r:priv_app:s0:c512,c768") - 1,
+          				      &sid))
+          		susfs_priv_app_sid = sid;
+          }
+
+          int susfs_ksu_handle_cmd(unsigned int cmd, void __user **arg)
+          {
+          	switch (cmd) {
+          #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+          	case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
+          		susfs_set_priority_uid_filter(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          	case CMD_SUSFS_ADD_SUS_PATH:
+          		susfs_add_sus_path(arg);
+          		break;
+          	case CMD_SUSFS_ADD_SUS_PATH_LOOP:
+          		susfs_add_sus_path_loop(arg);
+          		break;
+          	case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
+          		susfs_set_sus_path_uid_filter(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          	case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
+          		susfs_set_hide_sus_mnts_for_non_su_procs(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          	case CMD_SUSFS_ADD_SUS_KSTAT:
+          	case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY:
+          		susfs_add_sus_kstat(arg);
+          		break;
+          	case CMD_SUSFS_UPDATE_SUS_KSTAT:
+          		susfs_update_sus_kstat(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+          	case CMD_SUSFS_SET_UNAME:
+          		susfs_set_uname(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+          	case CMD_SUSFS_ENABLE_LOG:
+          		susfs_enable_log(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          	case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG:
+          		susfs_set_cmdline_or_bootconfig(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+          	case CMD_SUSFS_ADD_OPEN_REDIRECT:
+          		susfs_add_open_redirect(arg);
+          		break;
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+          	case CMD_SUSFS_ADD_SUS_MAP:
+          		susfs_add_sus_map(arg);
+          		break;
+          #endif
+          	case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
+          		if (!susfs_ksu_sid)
+          			susfs_cache_selinux_sids();
+          		susfs_set_avc_log_spoofing(arg);
+          		break;
+          	case CMD_SUSFS_SHOW_ENABLED_FEATURES:
+          		susfs_get_enabled_features(arg);
+          		break;
+          	case CMD_SUSFS_SHOW_VARIANT:
+          		susfs_show_variant(arg);
+          		break;
+          	case CMD_SUSFS_SHOW_VERSION:
+          		susfs_show_version(arg);
+          		break;
+          	default:
+          		break;
+          	}
+          	return 0;
+          }
+
+          static int __init susfs_ksu_glue_init(void)
+          {
+          	susfs_init();
+          	return 0;
+          }
+          late_initcall(susfs_ksu_glue_init);
+
+          #endif /* CONFIG_KSU_SUSFS */
+          SUSFS_KSU_GLUE_C
+
+          cat > fs/xxksu_susfs_lifecycle.c <<'XXKSU_LIFECYCLE_C'
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * Lifecycle bridge callbacks invoked from xxKSU.
+           */
+          #include <linux/cache.h>
+          #include <linux/compiler.h>
+          #include <linux/sched.h>
+          #include <linux/thread_info.h>
+          #include <linux/workqueue.h>
+          #include <linux/susfs.h>
+          #include <linux/susfs_def.h>
+          #include <linux/xxksu_parent_bridge.h>
+
+          extern struct work_struct susfs_extra_works;
+          extern void susfs_cache_selinux_sids(void);
+
+          bool xxksu_selinux_hide_enabled __read_mostly = true;
+
+          void xxksu_parent_set_selinux_hide(bool enable)
+          {
+          	WRITE_ONCE(xxksu_selinux_hide_enabled, enable);
+          }
+
+          void xxksu_parent_reset_task(void)
+          {
+          	susfs_clear_current_proc_no_su();
+          	susfs_clear_current_proc_umounted();
+          	susfs_clear_current_proc_umounted_for_zygote_next();
+          }
+
+          void xxksu_parent_deny_task(void)
+          {
+          	susfs_set_current_proc_no_su();
+          }
+
+          void xxksu_parent_finish_umount(void)
+          {
+          	susfs_set_current_proc_umounted();
+          	schedule_work(&susfs_extra_works);
+          }
+
+          void xxksu_parent_post_fs_data(void)
+          {
+          	susfs_cache_selinux_sids();
+          	susfs_start_sdcard_monitor_fn();
+          }
+
+          void xxksu_parent_packages_changed(void)
+          {
+          #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+          	susfs_parse_priority_app_strings();
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          	susfs_parse_sus_path_app_strings();
+          #endif
+          }
+          XXKSU_LIFECYCLE_C
+
+          # ---- Sambung glue ke fs/Kconfig, fs/Makefile, kernel/reboot.c, kernel/kallsyms.c ----
+          python3 - <<'WIRE_SUSFS_GLUE_PY'
+          import sys
+
+          def ganti(path, lama, baru, label):
+              with open(path, encoding='utf-8', errors='surrogateescape', newline='') as f:
+                  s = f.read()
+              eol = '\r\n' if '\r\n' in s else '\n'
+              lama_e = lama.replace('\n', eol)
+              baru_e = baru.replace('\n', eol)
+              if baru_e in s:
+                  print(f"[=] {label}: sudah terpasang")
+                  return
+              n = s.count(lama_e)
+              if n != 1:
+                  sys.exit(f"ERROR: {label}: anchor di {path} cocok {n}x (harus 1)")
+              with open(path, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                  f.write(s.replace(lama_e, baru_e, 1))
+              print(f"[+] {label}")
+
+          with open("fs/Kconfig", encoding='utf-8', errors='surrogateescape', newline='') as f:
+              k_raw = f.read()
+          k_eol = '\r\n' if '\r\n' in k_raw else '\n'
+          k_lines = k_raw.splitlines(keepends=True)
+          k_entry = 'source "fs/Kconfig.susfs"' + k_eol
+          if any(l.strip() == 'source "fs/Kconfig.susfs"' for l in k_lines):
+              print("[=] fs/Kconfig -> source fs/Kconfig.susfs: sudah terpasang")
+          else:
+              idxs = [i for i, l in enumerate(k_lines) if l.strip() == "endmenu"]
+              if not idxs:
+                  sys.exit("ERROR: tidak ada 'endmenu' di fs/Kconfig")
+              k_lines.insert(idxs[-1], k_entry)
+              with open("fs/Kconfig", 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                  f.writelines(k_lines)
+              print("[+] fs/Kconfig -> source fs/Kconfig.susfs")
+
+          ganti("fs/Makefile",
+                "obj-$(CONFIG_KSU_SUSFS) += susfs.o\n",
+                "obj-$(CONFIG_KSU_SUSFS) += susfs.o susfs_ksu_glue.o xxksu_susfs_lifecycle.o\n",
+                "fs/Makefile -> tambah susfs_ksu_glue.o + xxksu_susfs_lifecycle.o")
+
+          ganti("kernel/reboot.c",
+                "#include <linux/syscore_ops.h>\n#include <linux/uaccess.h>\n",
+                "#include <linux/syscore_ops.h>\n#include <linux/uaccess.h>\n"
+                "#ifdef CONFIG_KSU_SUSFS\n"
+                "#include <linux/cred.h>\n"
+                "#include <linux/kernel.h>\n"
+                "#include <linux/susfs_def.h>\n"
+                "#include <linux/xxksu_parent_bridge.h>\n"
+                "#define SUSFS_KSU_INSTALL_MAGIC1 0xDEADBEEFU\n"
+                "#endif\n",
+                "kernel/reboot.c -> include & deklarasi SUSFS")
+
+          ganti("kernel/reboot.c",
+                "\t/* We only trust the superuser with rebooting the system. */\n",
+                "#ifdef CONFIG_KSU_SUSFS\n"
+                "\tif (system_state == SYSTEM_RUNNING &&\n"
+                "\t    (u32)magic1 == SUSFS_KSU_INSTALL_MAGIC1 &&\n"
+                "\t    (u32)magic2 == SUSFS_MAGIC &&\n"
+                "\t    uid_eq(current_uid(), GLOBAL_ROOT_UID)) {\n"
+                "\t\treturn susfs_ksu_handle_cmd(cmd, &arg);\n"
+                "\t}\n"
+                "#endif\n\n"
+                "\t/* We only trust the superuser with rebooting the system. */\n",
+                "kernel/reboot.c -> dispatch SUSFS_MAGIC root-only")
+
+          ganti("kernel/kallsyms.c",
+                '\t\t\tsusfs_starts_with(iter->name, "__ksu_") ||\n'
+                '\t\t\tsusfs_starts_with(iter->name, "susfs_") ||\n',
+                '\t\t\tsusfs_starts_with(iter->name, "__ksu_") ||\n'
+                '\t\t\tsusfs_starts_with(iter->name, "xxksu_") ||\n'
+                '\t\t\tsusfs_starts_with(iter->name, "susfs_") ||\n',
+                "kernel/kallsyms.c -> sembunyikan simbol xxksu_*")
+          WIRE_SUSFS_GLUE_PY
+
+          # ---- Perbaikan timing A-B SELinux (filter tipe KSU native di services.c) ----
+          python3 - <<'SEPOLICY_TIMING_FIX_PY'
+          import sys
+
+          def patch_exact(path, old, new, label):
+              with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  s = f.read()
+              eol = "\r\n" if "\r\n" in s else "\n"
+              old_e = old.replace("\n", eol)
+              new_e = new.replace("\n", eol)
+              if new_e in s:
+                  print(f"[=] {label}: sudah terpasang")
+                  return
+              n = s.count(old_e)
+              if n != 1:
+                  sys.exit(f"ERROR: {label}: anchor di {path} cocok {n}x (harus 1)")
+              with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  f.write(s.replace(old_e, new_e, 1))
+              print(f"[+] {label}")
+
+          patch_exact(
+              "security/selinux/ss/policydb.h",
+              "\tunsigned char primary;\t/* primary name? */\n"
+              "\tunsigned char attribute;/* attribute ?*/\n"
+              "};\n",
+              "\tunsigned char primary;\t/* primary name? */\n"
+              "\tunsigned char attribute;/* attribute ?*/\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tunsigned char ksu_hidden;\n"
+              "#endif\n"
+              "};\n",
+              "policydb.h -> type_datum.ksu_hidden",
+          )
+
+          patch_exact(
+              "security/selinux/ss/services.c",
+              "#include <net/netlabel.h>\n",
+              "#include <net/netlabel.h>\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "#include <linux/cred.h>\n"
+              "#include <linux/thread_info.h>\n"
+              "#include <linux/uidgid.h>\n"
+              "#include <linux/xxksu_parent_bridge.h>\n"
+              "#endif\n",
+              "services.c -> include xxksu_parent_bridge.h",
+          )
+
+          patch_exact(
+              "security/selinux/ss/services.c",
+              "static int string_to_context_struct(struct policydb *pol,\n"
+              "\t\t\t\t    struct sidtab *sidtabp,\n"
+              "\t\t\t\t    char *scontext,\n"
+              "\t\t\t\t    struct context *ctx,\n"
+              "\t\t\t\t    u32 def_sid)\n",
+              "static int string_to_context_struct(struct policydb *pol,\n"
+              "\t\t\t\t    struct sidtab *sidtabp,\n"
+              "\t\t\t\t    char *scontext,\n"
+              "\t\t\t\t    struct context *ctx,\n"
+              "\t\t\t\t    u32 def_sid\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\t\t\t\t    , bool hide_ksu_types\n"
+              "#endif\n"
+              "\t\t\t\t    )\n",
+              "services.c -> signature string_to_context_struct",
+          )
+
+          patch_exact(
+              "security/selinux/ss/services.c",
+              "\ttypdatum = hashtab_search(pol->p_types.table, scontextp);\n"
+              "\tif (!typdatum || typdatum->attribute)\n"
+              "\t\tgoto out;\n",
+              "\ttypdatum = hashtab_search(pol->p_types.table, scontextp);\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tif (!typdatum || typdatum->attribute ||\n"
+              "\t    (hide_ksu_types && typdatum->ksu_hidden))\n"
+              "\t\tgoto out;\n"
+              "#else\n"
+              "\tif (!typdatum || typdatum->attribute)\n"
+              "\t\tgoto out;\n"
+              "#endif\n",
+              "services.c -> tolak tipe ksu_hidden di string_to_context_struct",
+          )
+
+          patch_exact(
+              "security/selinux/ss/services.c",
+              "\tstruct context context;\n"
+              "\tint rc = 0;\n",
+              "\tstruct context context;\n"
+              "\tint rc = 0;\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tbool hide_ksu_types;\n"
+              "#endif\n",
+              "services.c -> deklarasi hide_ksu_types (C89)",
+          )
+
+          patch_exact(
+              "security/selinux/ss/services.c",
+              "\tread_lock(&state->ss->policy_rwlock);\n"
+              "\tpolicydb = &state->ss->policydb;\n"
+              "\tsidtab = state->ss->sidtab;\n"
+              "\trc = string_to_context_struct(policydb, sidtab, scontext2,\n"
+              "\t\t\t\t      &context, def_sid);\n",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\thide_ksu_types = !force &&\n"
+              "\t\t\t READ_ONCE(xxksu_selinux_hide_enabled) &&\n"
+              "\t\t\t from_kuid(&init_user_ns, current_uid()) >= 10000U &&\n"
+              "\t\t\t test_thread_flag(TIF_SECCOMP);\n"
+              "#endif\n"
+              "\tread_lock(&state->ss->policy_rwlock);\n"
+              "\tpolicydb = &state->ss->policydb;\n"
+              "\tsidtab = state->ss->sidtab;\n"
+              "\trc = string_to_context_struct(policydb, sidtab, scontext2,\n"
+              "\t\t\t\t      &context, def_sid\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\t\t\t\t      , hide_ksu_types\n"
+              "#endif\n"
+              "\t\t\t\t      );\n",
+              "services.c -> teruskan hide_ksu_types di security_context_to_sid_core",
+          )
+
+          patch_exact(
+              "security/selinux/ss/services.c",
+              "\t\trc = string_to_context_struct(args->newp, NULL, s,\n"
+              "\t\t\t\t\t      newc, SECSID_NULL);\n",
+              "\t\trc = string_to_context_struct(args->newp, NULL, s,\n"
+              "\t\t\t\t\t      newc, SECSID_NULL\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\t\t\t\t\t      , false\n"
+              "#endif\n"
+              "\t\t\t\t\t      );\n",
+              "services.c -> convert_context tetap hide_ksu_types=false",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/selinux/sepolicy.c",
+              "\ttype->primary = 1;\n"
+              "\ttype->value = value;\n"
+              "\ttype->attribute = attr;\n",
+              "\ttype->primary = 1;\n"
+              "\ttype->value = value;\n"
+              "\ttype->attribute = attr;\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\ttype->ksu_hidden = !attr;\n"
+              "#endif\n",
+              "sepolicy.c -> tandai tipe baru add_type() sebagai ksu_hidden",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.h",
+              "static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, const bool types_only)\n",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "static bool ksu_should_destroy_access_rule(const char *str, size_t limit)\n"
+              "{\n"
+              "\tif (!str)\n"
+              "\t\treturn false;\n"
+              "\n"
+              "\tconst char *str2 = strnchr(str, limit, ' ');\n"
+              "\tif (!str2)\n"
+              "\t\treturn false;\n"
+              "\n"
+              "{\n"
+              "\tstruct ksu_hide_buf *rule_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_rule_list);\n"
+              "\tif (unlikely(!rule_buf))\n"
+              "\t\treturn false;\n"
+              "\n"
+              "\tsize_t offset = 0;\n"
+              "\twhile (rule_buf->len > offset) {\n"
+              "\t\tconst char *src_rule = rule_buf->data + offset;\n"
+              "\t\tsize_t src_sz = strlen(src_rule) + 1;\n"
+              "\n"
+              "\t\tconst char *tgt_rule = src_rule + src_sz;\n"
+              "\t\tsize_t tgt_sz = strlen(tgt_rule) + 1;\n"
+              "\n"
+              "\t\tif (strnstr(str, src_rule, str2 - str) && strnstr(str2, tgt_rule, limit - (str2 - str)))\n"
+              "\t\t\treturn true;\n"
+              "\n"
+              "\t\toffset = offset + src_sz + tgt_sz;\n"
+              "\t}\n"
+              "}\n"
+              "\treturn false;\n"
+              "}\n"
+              "#else\n"
+              "static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, const bool types_only)\n",
+              "selinux_hide.h -> tambah ksu_should_destroy_access_rule",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.h",
+              "\tmemset_explicit(stack, s[1], n);\n"
+              "}\n"
+              "\n"
+              "#endif\n",
+              "\tmemset_explicit(stack, s[1], n);\n"
+              "}\n"
+              "#endif /* CONFIG_KSU_SUSFS */\n"
+              "\n"
+              "#endif\n",
+              "selinux_hide.h -> tutup guard CONFIG_KSU_SUSFS",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide_arm64.c",
+              "\tino_t ino = file_inode(file)->i_ino;\n"
+              "\n"
+              "\tchar *data = simple_transaction_get(file, buf, size);\n"
+              "\tif (IS_ERR(data))\n"
+              "\t\treturn PTR_ERR(data);\n"
+              "\n"
+              "\tif (ino == SEL_CONTEXT && ksu_should_destroy_context(data, size, true)) {\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: simple_transaction_get: context: destroy: %s \\n\", data);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\treturn ERR_PTR(-EINVAL);\n"
+              "\n"
+              "//\t\treplace_after_second_colon(data, size);\n"
+              "//\t\tdo_useless_alloc(size);\n"
+              "\t}\n"
+              "\n"
+              "\tif (ino == SEL_ACCESS && ksu_should_destroy_context(data, size, false)) {\n"
+              "\t\tpr_info(\"selinux_hide: simple_transaction_get: access: destroy: %s \\n\", data);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\treturn ERR_PTR(-EINVAL);\n"
+              "\n"
+              "//\t\treplace_after_second_colon(data, size);\n"
+              "//\t\tdo_useless_alloc(size);\n"
+              "\t}\n"
+              "\treturn data;\n",
+              "\tino_t ino = file_inode(file)->i_ino;\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tif (ino != SEL_ACCESS)\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\tchar kbuf[128];\n"
+              "\tsize_t len = (size < 128) ? size : 127;\n"
+              "\n"
+              "\tif (!!copy_from_user(kbuf, buf, len))\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\tkbuf[len] = '\\0';\n"
+              "\tif (ksu_should_destroy_access_rule(kbuf, len)) {\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: simple_transaction_get: destroy rule: %s \\n\", kbuf);\n"
+              "\t\treturn ERR_PTR(-EINVAL);\n"
+              "\t}\n"
+              "\tgoto skip_destroy;\n"
+              "#else\n"
+              "\tchar *data = simple_transaction_get(file, buf, size);\n"
+              "\tif (IS_ERR(data))\n"
+              "\t\treturn data;\n"
+              "\n"
+              "\tif (ino == SEL_CONTEXT && ksu_should_destroy_context(data, size, true)) {\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: simple_transaction_get: context: destroy: %s \\n\", data);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\treturn ERR_PTR(-EINVAL);\n"
+              "\t}\n"
+              "\n"
+              "\tif (ino == SEL_ACCESS && ksu_should_destroy_context(data, size, false)) {\n"
+              "\t\tpr_info(\"selinux_hide: simple_transaction_get: access: destroy: %s \\n\", data);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\tdo_useless_alloc(size);\n"
+              "\t\treturn ERR_PTR(-EINVAL);\n"
+              "\t}\n"
+              "\treturn data;\n"
+              "#endif\n",
+              "selinux_hide_arm64.c -> sh_simple_transaction_get khusus rule SEL_ACCESS",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide_arm64.c",
+              "static void *security_context_to_sid_core_fn __read_mostly = nullptr;\n",
+              "#ifndef CONFIG_KSU_SUSFS\n"
+              "static void *security_context_to_sid_core_fn __read_mostly = nullptr;\n",
+              "selinux_hide_arm64.c -> bungkus wrapper sh_security_context_to_sid*",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide_arm64.c",
+              "static inline int patch_branch_context_to_sid(void)\n"
+              "{\n"
+              "\tpatch_branch_context_to_sid_inode_setxattr();\n"
+              "\tpatch_branch_context_to_sid_procattr();\n"
+              "\treturn 0;\n"
+              "}\n",
+              "#endif /* !CONFIG_KSU_SUSFS */\n"
+              "\n"
+              "static inline int patch_branch_context_to_sid(void)\n"
+              "{\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tpr_info(\"selinux_hide: context_to_sid hiding active natively in SELinux services\\n\");\n"
+              "\tksu_decide_inode_setxattr(true);\n"
+              "\tksu_decide_setprocattr(true);\n"
+              "#else\n"
+              "\tpatch_branch_context_to_sid_inode_setxattr();\n"
+              "\tpatch_branch_context_to_sid_procattr();\n"
+              "#endif\n"
+              "\treturn 0;\n"
+              "}\n",
+              "selinux_hide_arm64.c -> pulihkan LSM setprocattr/inode_setxattr tanpa patch cabang",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.c",
+              "static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *value, size_t size)\n"
+              "{\n"
+              "\tif (unlikely(!ksu_selinux_hide_enabled))\n",
+              "static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *value, size_t size)\n"
+              "{\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\treturn 0;\n"
+              "#else\n"
+              "\tif (unlikely(!ksu_selinux_hide_enabled))\n",
+              "selinux_hide.c -> nonaktifkan ksu_hide_setprocattr_inline",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.c",
+              "\tpr_info_ratelimited(\"selinux_hide: setprocattr: destroy: %.*s\\n\", size, str);\n"
+              "\treplace_after_second_colon((char *)str, size);\n"
+              "\tdo_useless_alloc(size);\n"
+              "\treturn 0;\n"
+              "}\n",
+              "\tpr_info_ratelimited(\"selinux_hide: setprocattr: destroy: %.*s\\n\", size, str);\n"
+              "\treplace_after_second_colon((char *)str, size);\n"
+              "\tdo_useless_alloc(size);\n"
+              "\treturn 0;\n"
+              "#endif\n"
+              "}\n",
+              "selinux_hide.c -> tutup guard ksu_hide_setprocattr_inline",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.c",
+              "static __always_inline int ksu_hide_setxattr_inline(const char *name, void *value, size_t size)\n"
+              "{\n"
+              "\tif (unlikely(!ksu_selinux_hide_enabled))\n",
+              "static __always_inline int ksu_hide_setxattr_inline(const char *name, void *value, size_t size)\n"
+              "{\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\treturn 0;\n"
+              "#else\n"
+              "\tif (unlikely(!ksu_selinux_hide_enabled))\n",
+              "selinux_hide.c -> nonaktifkan ksu_hide_setxattr_inline",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.c",
+              "\tpr_info_ratelimited(\"selinux_hide: inode_setxattr: destroy: %.*s\\n\", size, str);\n"
+              "\treplace_after_second_colon((char *)str, size);\n"
+              "\treturn 0;\n"
+              "}\n",
+              "\tpr_info_ratelimited(\"selinux_hide: inode_setxattr: destroy: %.*s\\n\", size, str);\n"
+              "\treplace_after_second_colon((char *)str, size);\n"
+              "\treturn 0;\n"
+              "#endif\n"
+              "}\n",
+              "selinux_hide.c -> tutup guard ksu_hide_setxattr_inline",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.c",
+              "\tino_t ino = file_inode(file)->i_ino;\n"
+              "\tif (ino != SEL_CONTEXT && ino != SEL_ACCESS)\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\t// two cachelines\n"
+              "\tchar kbuf[128];\n"
+              "\tsize_t len = (size < 128) ? size : 127;\n"
+              "\n"
+              "\tif (!!copy_from_user(kbuf, buf, len))\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\tkbuf[len] = '\\0';\n"
+              "\tif (ksu_should_destroy_context(kbuf, len, false)) {\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: selinux_transaction_write: destroy: %s \\n\", kbuf);\n"
+              "\t\t// buf = (const char __user *)current->mm->start_stack;\n"
+              "\t\tdo_useless_alloc(len);\n"
+              "\t\treturn -EINVAL;\n"
+              "\t}\n",
+              "\tino_t ino = file_inode(file)->i_ino;\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tif (ino != SEL_ACCESS)\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\tchar kbuf[128];\n"
+              "\tsize_t len = (size < 128) ? size : 127;\n"
+              "\n"
+              "\tif (!!copy_from_user(kbuf, buf, len))\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\tkbuf[len] = '\\0';\n"
+              "\tif (ksu_should_destroy_access_rule(kbuf, len)) {\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: selinux_transaction_write: destroy rule: %s \\n\", kbuf);\n"
+              "\t\treturn -EINVAL;\n"
+              "\t}\n"
+              "#else\n"
+              "\tif (ino != SEL_CONTEXT && ino != SEL_ACCESS)\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\t// two cachelines\n"
+              "\tchar kbuf[128];\n"
+              "\tsize_t len = (size < 128) ? size : 127;\n"
+              "\n"
+              "\tif (!!copy_from_user(kbuf, buf, len))\n"
+              "\t\tgoto skip_destroy;\n"
+              "\n"
+              "\tkbuf[len] = '\\0';\n"
+              "\tif (ksu_should_destroy_context(kbuf, len, false)) {\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: selinux_transaction_write: destroy: %s \\n\", kbuf);\n"
+              "\t\t// buf = (const char __user *)current->mm->start_stack;\n"
+              "\t\tdo_useless_alloc(len);\n"
+              "\t\treturn -EINVAL;\n"
+              "\t}\n"
+              "#endif\n",
+              "selinux_hide.c -> fallback transaction_write khusus rule SEL_ACCESS",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.c",
+              "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n"
+              "\t\tmsleep(1000);\n",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\twhile (*(volatile bool *)&ksu_vfs_read_hook)\n"
+              "\t\tmsleep(1000);\n"
+              "#else\n"
+              "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n"
+              "\t\tmsleep(1000);\n"
+              "#endif\n",
+              "selinux_hide.c -> perbaiki race boot if->while ksu_vfs_read_hook",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.c",
+              "\tif (enable)\n"
+              "\t\tksu_selinux_hide_enabled = true;\n"
+              "\telse\n"
+              "\t\tksu_selinux_hide_enabled = false;\n",
+              "\tif (enable)\n"
+              "\t\tksu_selinux_hide_enabled = true;\n"
+              "\telse\n"
+              "\t\tksu_selinux_hide_enabled = false;\n"
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\txxksu_parent_set_selinux_hide(enable);\n"
+              "#endif\n",
+              "selinux_hide.c -> sinkronkan xxksu_selinux_hide_enabled",
+          )
+
+          for _p in (
+              "security/selinux/ss/policydb.h",
+              "security/selinux/ss/services.c",
+              "KernelSU/kernel/selinux/sepolicy.c",
+              "KernelSU/kernel/feature/selinux_hide.h",
+              "KernelSU/kernel/feature/selinux_hide_arm64.c",
+              "KernelSU/kernel/feature/selinux_hide.c",
+          ):
+              _t = open(_p, encoding="utf-8", errors="surrogateescape").read()
+              if _t.count("{") != _t.count("}"):
+                  sys.exit(f"ERROR: {_p} brace tidak seimbang")
+          print("OK: perbaikan timing A-B SELinux terpasang dan diverifikasi (6 berkas)")
+          SEPOLICY_TIMING_FIX_PY
+
+          grep -q 'CFLAGS_susfs.o += -DSUSFS_KERNEL_READ_NEW' fs/Makefile || {
+            echo "ERROR: CFLAGS_susfs.o += -DSUSFS_KERNEL_READ_NEW hilang dari fs/Makefile"
+            exit 1
+          }
+          SUSFS_VER=$(sed -n 's/^#define SUSFS_VERSION "\([^"]*\)".*/\1/p' include/linux/susfs.h | head -n1)
+          test -n "$SUSFS_VER" || { echo "ERROR: SUSFS_VERSION tidak terbaca"; exit 1; }
+          echo "SUSFS_SHA=${SUSFS_PIN:0:9}" >> "$GITHUB_ENV"
+          echo "SUSFS_VER=$SUSFS_VER" >> "$GITHUB_ENV"
+          echo "SUSFS $SUSFS_VER @ ${SUSFS_PIN:0:9} + glue xxKSU: SUKSES"
+
+      - name: Bersihkan -dirty dari setlocalversion
+        working-directory: kernel
+        run: |
+          if [ -f scripts/setlocalversion ]; then
+            sed -i 's/-dirty//g' scripts/setlocalversion
+          fi
+          find . -name setlocalversion -exec sed -i 's/-dirty//g' {} + 2>/dev/null || true
+          echo "OK: setlocalversion dibersihkan dari -dirty"
+
+      - name: Integrasikan NoMount (setup.sh resmi, driver di-PIN)
+        working-directory: kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf NoMount fs/nomount
+          if git clone -q https://github.com/maxsteeel/nomount NoMount && \
+             git -C NoMount fetch -q origin "$NOMOUNT_PIN" && \
+             curl -fLSs "https://raw.githubusercontent.com/maxsteeel/nomount/${NOMOUNT_LOADER_PIN}/kernel/setup.sh" | bash -s "$NOMOUNT_PIN"; then
+            test "$(git -C NoMount rev-parse HEAD)" = "$NOMOUNT_PIN" || {
+              echo "ERROR: NoMount tidak di commit pin ($NOMOUNT_PIN), aktual: $(git -C NoMount rev-parse HEAD)"
+              exit 1
+            }
+          else
+            echo "[!] Upstream NoMount gagal - fallback ke arsip-sumber (nomount-${NOMOUNT_PIN:0:12}.tar.gz)"
+            rm -rf NoMount fs/nomount
+            gh release download arsip-sumber --repo "$GH_REPO" \
+              --pattern "nomount-${NOMOUNT_PIN:0:12}.tar.gz" --dir /tmp --clobber
+            mkdir -p NoMount
+            tar -xzf "/tmp/nomount-${NOMOUNT_PIN:0:12}.tar.gz" --strip-components=1 -C NoMount
+            rm -f "/tmp/nomount-${NOMOUNT_PIN:0:12}.tar.gz"
+            ln -sf "../NoMount/kernel/src" fs/nomount
+            grep -qF 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+            grep -qF 'source "fs/nomount/Kconfig"' fs/Kconfig || sed -i '/endmenu/i\source "fs/nomount/Kconfig"' fs/Kconfig
+          fi
+
+          test -L fs/nomount || { echo "ERROR: symlink fs/nomount gagal"; exit 1; }
+          for f in Kconfig Makefile nomount.c nomount.h; do
+            test -s "fs/nomount/$f" || { echo "ERROR: fs/nomount/$f tidak ada"; exit 1; }
+          done
+
+          # Perbaikan bug duplikasi fs/Kconfig upstream
+          python3 - <<'PYEOF'
+          path = "fs/Kconfig"
+          target = 'source "fs/nomount/Kconfig"\n'
+          with open(path) as f:
+              lines = f.readlines()
+          idxs = [i for i, l in enumerate(lines) if l == target]
+          if len(idxs) == 0:
+              raise SystemExit("ERROR: source fs/nomount/Kconfig tidak ditemukan")
+          elif len(idxs) > 1:
+              endmenu_idxs = [i for i, l in enumerate(lines) if l.strip() == "endmenu"]
+              if not endmenu_idxs:
+                  raise SystemExit("ERROR: tidak ada endmenu di fs/Kconfig")
+              last_endmenu = endmenu_idxs[-1]
+              keep_idx = last_endmenu - 1 if (last_endmenu - 1) in idxs else idxs[-1]
+              new_lines = [l for i, l in enumerate(lines) if l != target or i == keep_idx]
+              with open(path, "w") as f:
+                  f.writelines(new_lines)
+              print(f"Diperbaiki: {len(idxs)} -> {new_lines.count(target)} baris source fs/nomount/Kconfig")
+          else:
+              print("OK: 1 baris source fs/nomount/Kconfig")
+          PYEOF
+
+          test "$(grep -cF 'source "fs/nomount/Kconfig"' fs/Kconfig)" = "1" || {
+            echo "ERROR: fs/Kconfig masih duplikat"
+            exit 1
+          }
+
+          # Penjaga SRCU / RCU
+          if grep -q 'nomount_srcu' fs/nomount/nomount.c fs/nomount/nomount.h; then
+            if grep -q 'DEFINE_STATIC_SRCU(nomount_srcu)' fs/nomount/nomount.h; then
+              echo "OK: nomount_srcu statis (DEFINE_STATIC_SRCU)"
+            elif grep -q 'init_srcu_struct(&nomount_srcu)' fs/nomount/nomount.c; then
+              echo "OK: nomount_srcu diinisialisasi manual"
+            else
+              echo "ERROR: nomount_srcu dipakai tanpa inisialisasi"
+              exit 1
+            fi
+          else
+            if grep -n 'srcu_read_lock\|synchronize_srcu\|srcu_struct' fs/nomount/nomount.c fs/nomount/nomount.h; then
+              echo "ERROR: sisa SRCU tanpa nomount_srcu"
+              exit 1
+            fi
+            echo "OK: NoMount memakai RCU biasa"
+          fi
+
+          # Penjaga struktur refcount resolver / materialize NoMount
+          NM=fs/nomount/nomount.c
+          N_GET_PATH="$(grep -c "&rule_info, true)" "$NM" || true)"
+          if [ "$N_GET_PATH" = "1" ]; then
+            echo "OK: bentuk lama (get_path tepat 1)"
+          else
+            N_RESOLVE="$(grep -cE "^static (bool|int) nm_resolve_rule(_from_leaf|_default)?\(" "$NM" || true)"
+            N_RINT="$(grep -cE "^static int nm_resolve_rule(_from_leaf|_default)?\(" "$NM" || true)"
+            N_INTOK=1
+            if [ "$N_RINT" != "0" ]; then
+              N_CALL="$(grep -cE "found = nm_resolve_rule(_from_leaf|_default)?\(" "$NM" || true)"
+              N_NEG="$(grep -cF "if (found < 0) return ERR_PTR(found);" "$NM" || true)"
+              N_SPUT="$(grep -cF "dput(rule_info->saved_parent)" "$NM" || true)"
+              N_NFREE="$(grep -cF "kfree(rule_info->r_name)" "$NM" || true)"
+              echo "Resolver int: pemanggil=$N_CALL cek-negatif=$N_NEG dput-saved_parent=$N_SPUT kfree-r_name=$N_NFREE"
+              if [ "$N_CALL" -lt 1 ] || [ "$N_NEG" != "$N_CALL" ] || [ "$N_SPUT" != "1" ] || [ "$N_NFREE" != "1" ]; then
+                N_INTOK=0
+              fi
+            fi
+            N_INC="$(grep -c "atomic_inc(&out->this_dir->refs)" "$NM" || true)"
+            N_PGET="$(grep -c "path_get(&out->r_path)" "$NM" || true)"
+            N_MAT="$(grep -c "^static struct dentry \*nm_materialize_rule(" "$NM" || true)"
+            N_DPUT="$(grep -c "nm_dir_put(rule_info->this_dir)" "$NM" || true)"
+            N_PPUT="$(grep -c "path_put(&rule_info->r_path)" "$NM" || true)"
+            N_LINC="$(grep -cF "atomic_inc(&out->leaf->refs)" "$NM" || true)"
+            N_LPUT="$(grep -cF "nm_leaf_put(rule_info->leaf)" "$NM" || true)"
+            N_LEAFOK=1
+            if [ "$N_LINC" != "0" ] || [ "$N_LPUT" != "0" ]; then
+              if [ "$N_LINC" != "$N_RESOLVE" ] || [ "$N_LPUT" != "1" ]; then N_LEAFOK=0; fi
+            fi
+            if [ "$N_RESOLVE" -ge 1 ] && [ "$N_INC" = "$N_RESOLVE" ] && [ "$N_PGET" = "$N_RESOLVE" ] \
+               && [ "$N_MAT" = "1" ] && [ "$N_DPUT" = "1" ] && [ "$N_PPUT" = "1" ] && [ "$N_INTOK" = "1" ] \
+               && [ "$N_LEAFOK" = "1" ]; then
+              echo "OK: struktur nm_resolve_rule + nm_materialize_rule seimbang"
+            else
+              echo "ERROR: guard NoMount gagal (resolve=$N_RESOLVE inc=$N_INC pget=$N_PGET mat=$N_MAT dput=$N_DPUT pput=$N_PPUT int=$N_INTOK leaf=$N_LEAFOK)"
+              exit 1
+            fi
+          fi
+
+          # Penjaga nm_clear_state / __nomount_clear_all
+          NM_CLEAR="$(awk '/^static void (__nomount_clear_all|nm_clear_state)\(/{f=1} f{print} f&&/^}/{exit}' "$NM")"
+          N_CLEAR="$(printf '%s\n' "$NM_CLEAR" | grep -c 'nm_detach_rule_locked(\|__nomount_delete_child_locked(\|nm_delete_child_locked(\|->children, NULL)' || true)"
+          test "$N_CLEAR" -ge 1 || { echo "ERROR: clear_state tidak melepas rule dari children"; exit 1; }
+          echo "OK: clear_state melepas rule dari children"
+
+          # Penjaga sentinel -2L, evict inode virtual generik, dan encode_fh FS 4.14
+          python3 - <<'NM_GUARDS_PY'
+          path = "fs/nomount/nomount.c"
+          with open(path) as f:
+              src = f.read()
+          with open("fs/nomount/nomount.h") as f:
+              hdr = f.read()
+
+          # 1. Sentinel -2L
+          sentinel = "(struct inode *)-2L"
+          fast = ("if (rule_info.this_dir && (splice_inode = "
+                  "smp_load_acquire(&rule_info.this_dir->v_inode))) {")
+          fixed = ("if (rule_info.this_dir && (splice_inode = "
+                   "smp_load_acquire(&rule_info.this_dir->v_inode)) && "
+                   "splice_inode != " + sentinel + ") {")
+          if sentinel in src and src.count(fixed) != 1:
+              if src.count(fast) != 1:
+                  raise SystemExit("ERROR: jalur cepat v_inode tidak dikenali")
+              i = src.index(fast)
+              j = src.find("goto do_splice;", i)
+              if j < 0:
+                  raise SystemExit("ERROR: goto do_splice hilang")
+              if sentinel not in src[i:j]:
+                  src = src.replace(fast, fixed)
+                  print("Ditambal: jalur cepat v_inode menolak -2L")
+
+          # 2. Evict inode virtual generik
+          virt = "inode->i_op != &nm_file_iops && inode->i_op != &nm_dir_iops && "
+          orig = "if (nm_sop && nm_sop->orig_sop && nm_sop->orig_sop->evict_inode) {"
+          fixed_ev = "if (" + virt + orig[len("if ("):]
+          def pulang_awal():
+              i = src.find("static void nm_hijacked_evict_inode(struct inode *inode)\n{")
+              j = src.find("\n}\n", i)
+              if i < 0 or j < 0: return False
+              body = src[i:j]
+              a = body.find("if (nm_inode_is_virtual(inode)) {")
+              b = body.find("return;", a)
+              c = body.find("orig_sop->evict_inode")
+              if a < 0 or b < 0 or c < 0 or not b < c: return False
+              cabang = body[a:b]
+              return ("truncate_inode_pages_final(&inode->i_data);" in cabang
+                      and "clear_inode(inode);" in cabang
+                      and "orig_sop" not in cabang
+                      and body.count("orig_sop->evict_inode(inode)") == 1
+                      and "return inode->i_op == &nm_file_iops || inode->i_op == &nm_dir_iops;" in hdr)
+          if ("nm_sop->fake_sop.evict_inode = nomount_hijacked_evict_inode;" not in src
+                  and "nm_sop->fake_sop.evict_inode = nm_hijacked_evict_inode;" not in src):
+              raise SystemExit("ERROR: evict_inode tidak dibajak NoMount")
+          if not ("nm_sop->fake_sop.destroy_inode = nomount_hijacked_destroy_inode;" in src
+                  or ("!virtual && nm_sop && nm_sop->orig_sop" in src)
+                  or pulang_awal()
+                  or src.count(fixed_ev) == 1):
+              i = src.find("static void nomount_hijacked_evict_inode(")
+              j = src.find("\n}\n", i)
+              if i < 0 or j < 0:
+                  raise SystemExit("ERROR: bentuk hijacked_evict_inode() tidak dikenali")
+              body = src[i:j]
+              if body.count(orig) != 1:
+                  raise SystemExit("ERROR: cabang evict_inode asli != 1")
+              src = src[:i] + body.replace(orig, fixed_ev) + src[j:]
+              print("Ditambal: evict inode virtual generik")
+
+          # 3. encode_fh hanya untuk FS ber-encode_fh
+          i = src.find("static void nm_install_export_hook(struct nm_sop *nm_sop)\n{")
+          if i >= 0:
+              j = src.find("\n}\n", i)
+              body = src[i:j]
+              lama = "    if (!sb->s_export_op || nm_sop->orig_export_op) return;\n"
+              baru = "    if (!sb->s_export_op || !sb->s_export_op->encode_fh || nm_sop->orig_export_op) return;\n"
+              if body.count("nm_sop->fake_export_op.encode_fh = nm_encode_fh;") != 1:
+                  raise SystemExit("ERROR: bentuk nm_install_export_hook() tidak dikenali")
+              if body.count(baru) == 1 or "->encode_fh" in body.split("nm_sop->orig_export_op = ")[0]:
+                  print("OK: hook encode_fh hanya untuk FS ber-encode_fh")
+              elif body.count(lama) == 1:
+                  src = src[:i] + body.replace(lama, baru) + src[j:]
+                  print("Ditambal: hook encode_fh NoMount dilewati untuk FS tanpa encode_fh")
+              else:
+                  raise SystemExit("ERROR: penjaga awal nm_install_export_hook() berubah")
+          elif "s_export_op" in src:
+              raise SystemExit("ERROR: s_export_op tanpa nm_install_export_hook()")
+
+          with open(path, "w") as f:
+              f.write(src)
+          print("OK: semua penjaga NoMount lolos")
+          NM_GUARDS_PY
+
+          test "$(grep -cF 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile)" = "1" || {
+            echo "ERROR: fs/Makefile tidak berisi tepat 1 obj-$(CONFIG_NOMOUNT) += nomount/"
+            exit 1
+          }
+          echo "NOMOUNT_SHA=${NOMOUNT_PIN:0:9}" >> "$GITHUB_ENV"
+          echo "NoMount @ ${NOMOUNT_PIN:0:9}: OK"
+
+      - name: Pastikan tidak ada residu Re:Kernel & Baseband-guard
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          for p in drivers/rekernel security/baseband-guard security/baseband_guard \
+                   security/selinux/include/bbg_tracing.h Baseband-guard; do
+            [ -e "$p" ] || [ -L "$p" ] && rm -rf "$p" || true
+          done
+          for f in drivers/Makefile drivers/Kconfig; do
+            grep -q 'rekernel' "$f" && sed -i '/rekernel/d' "$f" || true
+          done
+          for f in drivers/android/binder.c drivers/android/binder_alloc.c kernel/signal.c; do
+            if grep -q 'rekernel' "$f"; then
+              echo "ERROR: $f masih mengandung hook Re:Kernel"
+              exit 1
+            fi
+          done
+          for f in security/Makefile security/Kconfig; do
+            if grep -qE 'baseband.guard|bbg_tracing' "$f"; then
+              sed -i -E '/^[[:space:]]*(obj-|source)/{ /baseband.guard/d }' "$f"
+              sed -i -E 's/,baseband_guard//g; s/baseband_guard,//g' "$f"
+              sed -i -E '/bbg_tracing/d' "$f"
+            fi
+          done
+          echo "OK: bebas residu Re:Kernel dan Baseband-guard"
+
+      - name: Samakan SUBLEVEL dengan versi stok (4.14.186)
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          N=$(grep -c '^SUBLEVEL = ' Makefile || true)
+          test "$N" = "1" || { echo "ERROR: baris SUBLEVEL ketemu $N kali"; exit 1; }
+          ASLI=$(sed -n 's/^SUBLEVEL = //p' Makefile)
+          if grep -qF '0$(PATCHLEVEL) \* 256 + 255)' Makefile; then
+            echo "OK: LINUX_VERSION_CODE memakai sublevel tetap 255"
+          else
+            TABRAK=$(grep -rIEn --include='*.c' --include='*.h' --exclude-dir=.git \
+                       'KERNEL_VERSION *\( *4 *, *14 *, *(18[7-9]|19[0-9]|[2-9][0-9][0-9]) *\)' . || true)
+            if [ -n "$TABRAK" ]; then
+              echo "ERROR: ada cabang KERNEL_VERSION(4,14,>186)"
+              exit 1
+            fi
+          fi
+          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 186/' Makefile
+          grep -qx 'SUBLEVEL = 186' Makefile || { echo "ERROR: SUBLEVEL gagal diubah"; exit 1; }
+          echo "SUBLEVEL: $ASLI -> 186"
+
+      - name: Pra-compile - perbaikan build source MTK
+        working-directory: kernel
+        run: |
+          grep -rlZ --include=Makefile --include=Kbuild --include='*.mk' --exclude-dir=.git \
+            -e '-Werror' . 2>/dev/null \
+            | xargs -0 -r sed -i -E -e 's/-Werror=[A-Za-z0-9_-]+//g' -e 's/(-Werror)([[:space:]]|$)/\2/g' || true
+          grep -rlZ --include='*.c' --include='*.h' --exclude-dir=.git --exclude-dir=patch_rejects \
+            'no_sanitize(' . 2>/dev/null \
+            | xargs -0 -r sed -i -E 's/__attribute__\(\(no_sanitize\("[^"]*"\)\)\)//g' || true
+          sed -i 's/inline void ksm_flock(/void ksm_flock(/' include/linux/keyslot-manager.h block/keyslot-manager.c || true
+          sed -i 's/^inline void blk_crypto_flock(/void blk_crypto_flock(/' include/linux/blk-crypto.h block/blk-crypto.c || true
+          sed -i 's/inline int typec_pd_start_entry(/int typec_pd_start_entry(/' drivers/misc/mediatek/typec/tcpc/inc/tcpci_typec.h drivers/misc/mediatek/typec/tcpc/tcpci_typec.c || true
+          find drivers/input/touchscreen -name focaltech_config.h -printf '%h\n' 2>/dev/null | while read d; do
+            mkdir -p "$d/include/firmware"
+            printf '0x00\n' > "$d/include/firmware/fw_sample.i"
+          done
+          grep -rl 'bq2597x_charger.o' --include=Makefile . 2>/dev/null | while read mk; do
+            echo 'CFLAGS_REMOVE_bq2597x_charger.o += -mgeneral-regs-only' >> "$mk"
+          done
+          echo -n 'no_sanitize( tersisa: '
+          grep -rl 'no_sanitize(' --include='*.h' --include='*.c' --exclude-dir=.git --exclude-dir=patch_rejects . 2>/dev/null | wc -l
+
+      - name: Setelan memori - swappiness 100 + zram lz4 + batas memcg
+        working-directory: kernel
+        run: |
+          python3 - <<'MEM_PY'
+          import sys
+
+          def ganti(path, lama, baru, label):
+              with open(path, encoding="utf-8", newline="") as f:
+                  s = f.read()
+              n_lama, n_baru = s.count(lama), s.count(baru)
+              if n_lama == 0 and n_baru == 1:
+                  print(f"[=] {label}: sudah terpasang")
+                  return
+              if n_lama != 1 or n_baru != 0:
+                  sys.exit(f"ERROR: {label}: anchor di {path} cocok {n_lama}x (tujuan {n_baru}x)")
+              with open(path, "w", encoding="utf-8", newline="") as f:
+                  f.write(s.replace(lama, baru))
+              print(f"[+] {label}")
+
+          ganti("mm/vmscan.c", "int vm_swappiness = 190;\n", "int vm_swappiness = 100;\n", "vm_swappiness 190 -> 100")
+          blok = ('\t\t.procname\t= "swappiness",\n'
+                  '\t\t.data\t\t= &vm_swappiness,\n'
+                  '\t\t.maxlen\t\t= sizeof(vm_swappiness),\n'
+                  '\t\t.mode\t\t= %s,\n'
+                  '\t\t.proc_handler\t= proc_dointvec_minmax,\n'
+                  '\t\t.extra1\t\t= &zero,\n'
+                  '\t\t.extra2\t\t= &two_hundred,\n')
+          ganti("kernel/sysctl.c", blok % "0444", blok % "0644", "/proc/sys/vm/swappiness 0444 -> 0644")
+          ganti("mm/memcontrol.c",
+                "#if 0\n\tif (val > 100)\n\t\treturn -EINVAL;\n#endif\n",
+                "\tif (val > 200)\n\t\treturn -EINVAL;\n",
+                "memory.swappiness 0..200")
+          ganti("drivers/block/zram/zram_drv.c",
+                'static const char *default_compressor = "zstd";\n',
+                'static const char *default_compressor = "lz4";\n',
+                "zram default_compressor zstd -> lz4")
+          MEM_PY
+
+      - name: Tambal CVE-2026-43499 (rtmutex remove_waiter)
+        working-directory: kernel
+        run: |
+          python3 - <<'CVE_PY'
+          import sys
+          PATH = 'kernel/locking/rtmutex.c'
+          def die(msg): sys.exit('cve-2026-43499: ' + msg)
+          def fungsi(s, kepala):
+              if s.count(kepala) != 1: die(f"kepala '{kepala}' ketemu {s.count(kepala)}x")
+              a = s.index(kepala); b = s.index('\n}\n', a) + 3
+              return a, b
+          def ganti(teks, lama, baru, label):
+              if teks.count(lama) != 1: die(f"anchor '{label}' ketemu {teks.count(lama)}x")
+              return teks.replace(lama, baru)
+          with open(PATH, encoding='utf-8', errors='surrogateescape') as f: s = f.read()
+          a, b = fungsi(s, 'static void remove_waiter(struct rt_mutex *lock,')
+          rw = s[a:b]
+          if 'waiter_task' not in rw:
+              rw = ganti(rw, '\tstruct task_struct *owner = rt_mutex_owner(lock);\n',
+                         '\tstruct task_struct *owner = rt_mutex_owner(lock);\n\tstruct task_struct *waiter_task = waiter->task;\n', 'owner')
+              rw = ganti(rw,
+                         '\traw_spin_lock(&current->pi_lock);\n\trt_mutex_dequeue(lock, waiter);\n\tcurrent->pi_blocked_on = NULL;\n\traw_spin_unlock(&current->pi_lock);\n',
+                         '\tif (!waiter_task) /* never enqueued */\n\t\treturn;\n\n\traw_spin_lock(&waiter_task->pi_lock);\n\trt_mutex_dequeue(lock, waiter);\n\twaiter_task->pi_blocked_on = NULL;\n\traw_spin_unlock(&waiter_task->pi_lock);\n',
+                         'dequeue current')
+              rw = ganti(rw, 'next_lock, NULL, current);\n', 'next_lock, NULL, waiter_task);\n', 'prio_chain')
+              if 'current' in rw: die('remove_waiter masih menyebut current')
+              s = s[:a] + rw + s[b:]
+          a, b = fungsi(s, 'int rt_mutex_start_proxy_lock(struct rt_mutex *lock,')
+          sp = s[a:b]
+          if 'if (unlikely(ret < 0))\n\t\tremove_waiter(lock, waiter);' not in sp:
+              sp = ganti(sp, '\tif (unlikely(ret))\n\t\tremove_waiter(lock, waiter);\n',
+                         '\tif (unlikely(ret < 0))\n\t\tremove_waiter(lock, waiter);\n', 'ret < 0')
+              s = s[:a] + sp + s[b:]
+          with open(PATH, 'w', encoding='utf-8', errors='surrogateescape') as f: f.write(s)
+          print('OK: CVE-2026-43499 terpasang')
+          CVE_PY
+
+      - name: Tambal WARN flush_work di blk-core (upstream 2e3c18d0ada1)
+        working-directory: kernel
+        run: |
+          python3 - <<'BLK_PY'
+          import sys
+          PATH = 'block/blk-core.c'
+          NOOP = 'blk_timeout_work_noop'
+          with open(PATH, encoding='utf-8', errors='surrogateescape', newline='') as f: s = f.read()
+          if NOOP not in s and 'INIT_WORK(&q->timeout_work, NULL);' in s:
+              if s.count('struct request_queue *blk_alloc_queue_node(') != 1 or s.count('\tINIT_WORK(&q->timeout_work, NULL);\n') != 1:
+                  sys.exit('blk-timeout-work: anchor berubah')
+              s = s.replace('struct request_queue *blk_alloc_queue_node(',
+                            'static void ' + NOOP + '(struct work_struct *work)\n{\n}\n\nstruct request_queue *blk_alloc_queue_node(', 1)
+              s = s.replace('\tINIT_WORK(&q->timeout_work, NULL);\n', '\tINIT_WORK(&q->timeout_work, ' + NOOP + ');\n', 1)
+              with open(PATH, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f: f.write(s)
+              print('OK: blk-core timeout_work memakai callback no-op')
+          else:
+              print('OK: blk-core timeout_work sudah aman')
+          BLK_PY
+
+      - name: Aktifkan xxKSU, SUSFS, NoMount & BBR+fq di defconfig
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          DEF=arch/arm64/configs/rosemary_defconfig
+          if grep -nE '^(# )?CONFIG_KSU' "$DEF"; then
+            echo "ERROR: $DEF sudah berisi CONFIG_KSU sebelum step ini."
+            exit 1
+          fi
+          {
+            echo ""
+            echo "CONFIG_DEBUG_KERNEL=y"
+            echo "CONFIG_KALLSYMS=y"
+            echo "CONFIG_KALLSYMS_ALL=y"
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_KSU_TAMPER_SYSCALL_TABLE=y"
+            echo "CONFIG_KSU_SUSFS=y"
+            echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
+            echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+            echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+            echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+            echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+            echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
+            echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+            echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+            echo "CONFIG_KSU_SUSFS_SUS_MAP=y"
+            echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+            echo ""
+            echo 'CONFIG_LOCALVERSION="-perf"'
+            echo "CONFIG_LOCALVERSION_AUTO=n"
+            echo ""
+            echo "CONFIG_NOMOUNT=y"
+            echo ""
+            echo "CONFIG_TCP_CONG_ADVANCED=y"
+            echo "CONFIG_TCP_CONG_CUBIC=y"
+            echo "CONFIG_TCP_CONG_BBR=y"
+            echo "CONFIG_DEFAULT_BBR=y"
+            echo "CONFIG_NET_SCHED=y"
+            echo "CONFIG_NET_SCH_FQ=y"
+            echo "CONFIG_NET_SCH_DEFAULT=y"
+            echo "CONFIG_DEFAULT_FQ=y"
+            echo ""
+          } >> "$DEF"
+          RESIDU_RE='^(CONFIG_REKERNEL|CONFIG_BBG|CONFIG_BASEBAND_GUARD)\b|^# CONFIG_(REKERNEL|BBG|BASEBAND_GUARD) '
+          if grep -qE "$RESIDU_RE" "$DEF"; then
+            sed -i -E "/$RESIDU_RE/d" "$DEF"
+          fi
+          echo "OK: defconfig diperbarui (xxKSU + 11 opsi SUSFS + NoMount + BBR+fq)"
+
+      - name: Cache toolchain proton-clang
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: clang-proton
+          key: proton-clang-${{ env.CLANG_PIN }}
+
+      - name: Ambil & verifikasi toolchain proton-clang
+        run: |
+          set -euo pipefail
+          if [ -x clang-proton/bin/clang ]; then
+            echo "Toolchain dari cache."
+          else
+            rm -rf clang-proton
+            git clone --depth=1 https://github.com/kdrag0n/proton-clang.git clang-proton
+          fi
+          clang-proton/bin/clang --version | head -2
+          test -d clang-proton/.git || {
+            echo "ERROR: cache clang-proton tanpa .git - hapus cache proton-clang-$CLANG_PIN"
+            exit 1
+          }
+          CLANG_SHA="$(git -C clang-proton rev-parse HEAD)"
+          if [ "$CLANG_SHA" != "$CLANG_PIN" ]; then
+            git -C clang-proton fetch --depth=1 origin "$CLANG_PIN" && git -C clang-proton checkout -q FETCH_HEAD || true
+            CLANG_SHA="$(git -C clang-proton rev-parse HEAD)"
+          fi
+          test "$CLANG_SHA" = "$CLANG_PIN" || {
+            echo "ERROR: proton-clang bukan pin ($CLANG_PIN), aktual: $CLANG_SHA"
+            exit 1
+          }
+          echo "OK: proton-clang ter-pin di $CLANG_PIN"
+
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ccache
+          key: ccache-rosemary-${{ github.run_id }}
+          restore-keys: |
+            ccache-rosemary-
+
+      - name: Compile kernel
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang-proton/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER=build
+          export KBUILD_BUILD_HOST=kernel
+          KBUILD_BUILD_TIMESTAMP="$(date -u)"
+          export KBUILD_BUILD_TIMESTAMP
+
+          if command -v ccache >/dev/null 2>&1; then
+            export CCACHE_DIR="$HOME/.ccache"
+            export CCACHE_MAXSIZE=2G
+            export CCACHE_COMPILERCHECK=content
+            export CCACHE_NOHASHDIR=true
+            ccache -M "$CCACHE_MAXSIZE" >/dev/null
+            ccache -z >/dev/null
+            CC_CMD="ccache clang"
+          else
+            CC_CMD="clang"
+          fi
+
+          HOST_TOOLS=(HOSTCC="gcc -B/usr/bin/" HOSTCXX="g++ -B/usr/bin/")
+          make O=out "${HOST_TOOLS[@]}" rosemary_defconfig
+
+          # Assert resolved .config sebelum kompilasi
+          for opt in \
+            CONFIG_KSU CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL \
+            CONFIG_KSU_TAMPER_SYSCALL_TABLE CONFIG_KSU_LSM_SECURITY_HOOKS CONFIG_COMPAT \
+            CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT \
+            CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER \
+            CONFIG_NOMOUNT CONFIG_TCP_CONG_ADVANCED CONFIG_TCP_CONG_BBR \
+            CONFIG_NET_SCHED CONFIG_NET_SCH_FQ CONFIG_NET_SCH_DEFAULT \
+            CONFIG_SWAP CONFIG_ZRAM CONFIG_CRYPTO_LZ4 CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE; do
+            grep -q "^${opt}=y\$" out/.config || { echo "ERROR: ${opt} bukan =y"; exit 1; }
+          done
+          for bad in CONFIG_KSU_HACK_ARM64_BRANCH_LINK CONFIG_KSU_DISABLE_32BIT_HOOKS CONFIG_KSU_DEBUG CONFIG_KSU_NOPRINTK; do
+            if grep -q "^${bad}=y\$" out/.config; then echo "ERROR: ${bad}=y aktif"; exit 1; fi
+          done
+          if grep -qE '^CONFIG_(KSU_MANUAL_HOOK|KSU_TRACEPOINT_HOOK|FGETPRIORITY|REKERNEL|BBG|BASEBAND_GUARD)=' out/.config; then
+            echo "ERROR: simbol terlarang aktif di .config"
+            exit 1
+          fi
+          grep -qx 'CONFIG_LOCALVERSION="-perf"' out/.config
+          ! grep -q '^CONFIG_LOCALVERSION_AUTO=y$' out/.config
+          grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' out/.config
+          grep -q '^CONFIG_DEFAULT_NET_SCH="fq"$' out/.config
+          grep -q '^CONFIG_BUILD_ARM64_APPENDED_KERNEL_IMAGE_NAME="Image.gz-dtb"$' out/.config
+          for baris in 'VERSION = 4' 'PATCHLEVEL = 14' 'SUBLEVEL = 186'; do
+            grep -qx "$baris" Makefile
+          done
+          grep -qxE 'EXTRAVERSION = ?' Makefile
+          echo "OK: seluruh assert .config lolos"
+
+          set -o pipefail
+          if ! make -k O=out -j"$(nproc)" \
+                ARCH=arm64 \
+                CC="$CC_CMD" \
+                "${HOST_TOOLS[@]}" \
+                AR=llvm-ar \
+                NM=llvm-nm \
+                OBJCOPY=llvm-objcopy \
+                OBJDUMP=llvm-objdump \
+                STRIP=llvm-strip \
+                CROSS_COMPILE=aarch64-linux-gnu- \
+                CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+                CONFIG_SECTION_MISMATCH_WARN_ONLY=y \
+                KCFLAGS="-Wno-error" 2>&1 | tee /tmp/build.log; then
+            echo "==================== BARIS ERROR ===================="
+            grep -niE "error:|fatal error|undefined reference|No such file|multiple definition|recipe for target|Error [0-9]" /tmp/build.log | tail -120 || true
+            exit 1
+          fi
+
+          REL="$(cat out/include/config/kernel.release 2>/dev/null || true)"
+          test "$REL" = "4.14.186-perf" || { echo "ERROR: kernel.release='$REL' (harus 4.14.186-perf)"; exit 1; }
+          grep -aq 'Linux version 4.14.186-perf ' out/vmlinux || { echo "ERROR: banner 4.14.186-perf tidak ada"; exit 1; }
+
+          for obj in out/fs/susfs.o out/fs/susfs_ksu_glue.o out/fs/xxksu_susfs_lifecycle.o; do
+            test -f "$obj" || { echo "ERROR: $obj tidak terbentuk"; exit 1; }
+          done
+          for sym in hook_aarch64_execve hook_aarch64_reboot hook_armeabi_execve \
+                     susfs_init susfs_ksu_handle_cmd susfs_is_current_ksu_domain \
+                     susfs_set_priority_uid_filter xxksu_parent_reset_task xxksu_parent_finish_umount \
+                     xxksu_parent_post_fs_data xxksu_parent_packages_changed; do
+            grep -qE "^[0-9a-f]+ [Tt] ${sym}\$" out/System.map || {
+              echo "ERROR: simbol $sym hilang dari System.map"
+              exit 1
+            }
+          done
+          echo "OK: vmlinux 4.14.186-perf + seluruh simbol xxKSU/SUSFS tertaut"
+          command -v ccache >/dev/null 2>&1 && ccache -s | head -8 || true
+
+      - name: Tentukan file kernel hasil
+        id: kimg
+        run: |
+          set -euo pipefail
+          BOOT="kernel/out/arch/arm64/boot"
+          IMG="Image.gz-dtb"
+          test -f "$BOOT/$IMG" || { echo "ERROR: $BOOT/$IMG tidak ada (DTB wajib ter-append)"; ls -la "$BOOT" || true; exit 1; }
+          echo "path=$BOOT/$IMG" >> "$GITHUB_OUTPUT"
+          echo "name=$IMG" >> "$GITHUB_OUTPUT"
+          echo "OK: $IMG ada ($(stat -c%s "$BOOT/$IMG") byte)"
+          if [ -f "$BOOT/dtbo.img" ]; then
+            echo "dtbo=$BOOT/dtbo.img" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "Verifikasi biner ARM64 (8 bukti SELinux timing & NoMount PR #131)"
+        env:
+          KIMG_PATH: ${{ steps.kimg.outputs.path }}
+        run: |
+          set -euo pipefail
+          python3 - "$KIMG_PATH" <<'VERIFY_ARM64_PY'
+          import re, struct, sys, zlib
+
+          raw = open(sys.argv[1], "rb").read()
+          decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          img = decomp.decompress(raw) + decomp.flush()
+          print(f"Decompressed Image: {len(img)} bytes")
+
+          tok_idx_off = None
+          tok_start = None
+          vals = None
+          for m_tok in re.finditer(b"0\x001\x002\x003\x004\x005\x006\x007\x008\x009\x00", img):
+              for off in range((m_tok.end() + 1) & ~1, min(len(img) - 512, m_tok.end() + 4096), 2):
+                  v = struct.unpack_from("<256H", img, off)
+                  if v[0] == 0 and v[255] < 4096 and all(v[i] < v[i + 1] for i in range(255)):
+                      for cand in range(max(0, off - v[255] - 128), off - v[255] + 1):
+                          if all(img[cand + v[i] - 1] == 0 and img[cand + v[i]] != 0 for i in range(1, 256)):
+                              end255 = img.index(b"\x00", cand + v[255])
+                              if end255 < off and all(b == 0 for b in img[end255:off]):
+                                  tok_idx_off, tok_start, vals = off, cand, v
+                                  break
+                      if tok_start is not None:
+                          break
+              if tok_start is not None:
+                  break
+          assert tok_start is not None, "token_table/index not found"
+          tokens = [img[tok_start + vals[i]:img.index(b"\x00", tok_start + vals[i])] for i in range(256)]
+
+          def try_markers(fmt, sz):
+              end_m = tok_start
+              while end_m >= sz and struct.unpack_from(fmt, img, end_m - sz)[0] == 0:
+                  end_m -= sz
+              cur_m = end_m - sz
+              while cur_m >= sz:
+                  vc = struct.unpack_from(fmt, img, cur_m)[0]
+                  vp = struct.unpack_from(fmt, img, cur_m - sz)[0]
+                  if vp < vc and (vc - vp) < 16384:
+                      cur_m -= sz
+                  else:
+                      break
+              if struct.unpack_from(fmt, img, cur_m)[0] != 0 or (end_m - cur_m) < 50 * sz:
+                  return None
+              n_m = (end_m - cur_m) // sz
+              last_m = struct.unpack_from(fmt, img, end_m - sz)[0]
+              m1 = struct.unpack_from(fmt, img, cur_m + sz)[0]
+              names_end = cur_m
+              while names_end > 0 and img[names_end - 1] == 0:
+                  names_end -= 1
+              cand_min = max(0, (names_end - last_m - 16384) & ~7)
+              cand_max = (names_end - last_m + 16) & ~7
+              for st in range(cand_min, cand_max + 1, 8):
+                  q = st; ok = True
+                  for _ in range(256):
+                      if q >= names_end or img[q] == 0: ok = False; break
+                      q += 1 + img[q]
+                  if ok and (q - st) == m1:
+                      return (st, names_end + 1, n_m)
+              return None
+
+          res = try_markers("<Q", 8) or try_markers("<I", 4)
+          assert res, "markers/names alignment failed"
+          names_start, names_end, _ = res
+
+          syms = []
+          q = names_start
+          while q < names_end:
+              ln = img[q]
+              if ln == 0 or q + 1 + ln > names_end: break
+              q += 1
+              rs = b"".join(tokens[b] for b in img[q:q + ln]); q += ln
+              syms.append((chr(rs[0]), rs[1:].decode("ascii", "replace")))
+          num_syms = len(syms)
+          idx = {n: i for i, (_, n) in enumerate(syms)}
+
+          p = len(img) - 24
+          while p > tok_idx_off:
+              r_off, r_info, r_add = struct.unpack_from("<QQQ", img, p)
+              if r_info == 0x403 and (r_off >> 40) == 0xffffff and (r_add >> 40) == 0xffffff:
+                  break
+              p -= 8
+          assert p > tok_idx_off, "No R_AARCH64_RELATIVE entries found"
+          rela_end = p + 24
+          while p >= 24:
+              r_off, r_info, r_add = struct.unpack_from("<QQQ", img, p - 24)
+              if r_info == 0x403: p -= 24
+              else: break
+          rela_start = p
+          n_rela = (rela_end - rela_start) // 24
+
+          run_len = 0; prev_off = -1; ksym_rela_start = None
+          for k in range(n_rela):
+              r_off, _, _ = struct.unpack_from("<QQQ", img, rela_start + k * 24)
+              if r_off == prev_off + 8:
+                  run_len += 1
+                  if run_len == num_syms - 1:
+                      ksym_rela_start = k - (num_syms - 1)
+                      break
+              else:
+                  run_len = 0
+              prev_off = r_off
+          assert ksym_rela_start is not None, "kallsyms_addresses run not found"
+
+          def sym_addr(i):
+              return struct.unpack_from("<QQQ", img, rela_start + (ksym_rela_start + i) * 24)[2]
+
+          base_va = sym_addr(idx["_text"])
+          va_to_sym = {sym_addr(i): n for i, (_, n) in enumerate(syms)}
+
+          def bl_targets(fn_name):
+              i = idx[fn_name]
+              va, va_next = sym_addr(i), sym_addr(i + 1)
+              insns = [struct.unpack_from("<I", img, va - base_va + k)[0] for k in range(0, va_next - va, 4)]
+              targets = []
+              for k, ins in enumerate(insns):
+                  if (ins & 0xfc000000) == 0x94000000:
+                      imm = ins & 0x03ffffff
+                      if imm & (1 << 25): imm -= (1 << 26)
+                      targets.append(va + k * 4 + imm * 4)
+              return va, va_next, insns, targets
+
+          # 1. xxksu_selinux_hide_enabled = 1
+          va_flag = sym_addr(idx["xxksu_selinux_hide_enabled"])
+          assert img[va_flag - base_va] == 1, "xxksu_selinux_hide_enabled != 1"
+          print(f"[OK] 1/8 xxksu_selinux_hide_enabled @ 0x{va_flag:x} = 1")
+
+          # 2. string_to_context_struct reads #9 & #10
+          _, _, insns, _ = bl_targets("string_to_context_struct")
+          ldrb_9 = [k for k, ins in enumerate(insns) if (ins & 0xffc00000) == 0x39400000 and ((ins >> 10) & 0xfff) == 9]
+          ldrb_10 = [k for k, ins in enumerate(insns) if (ins & 0xffc00000) == 0x39400000 and ((ins >> 10) & 0xfff) == 10]
+          assert ldrb_9 and ldrb_10, "string_to_context_struct missing ldrb #9/#10"
+          print(f"[OK] 2/8 string_to_context_struct: ldrb #9={ldrb_9}, #10={ldrb_10}")
+
+          def find_adrp_page(fn_va, fn_insns, target_page):
+              hits = []
+              for k, ins in enumerate(fn_insns):
+                  if (ins & 0x9f000000) == 0x90000000:
+                      imm = (((ins >> 5) & 0x7ffff) << 2) | ((ins >> 29) & 0x3)
+                      if imm & (1 << 20):
+                          imm -= (1 << 21)
+                      if (((fn_va + k * 4) & ~0xfff) + (imm << 12)) == target_page:
+                          hits.append(k)
+              return hits
+
+          # 3. security_context_to_sid_core references xxksu_selinux_hide_enabled
+          va_core, _, core_insns, _ = bl_targets("security_context_to_sid_core")
+          flag_page = va_flag & ~0xfff
+          adrp_hits = find_adrp_page(va_core, core_insns, flag_page)
+          assert adrp_hits, "security_context_to_sid_core missing adrp -> xxksu_selinux_hide_enabled"
+          print(f"[OK] 3/8 security_context_to_sid_core: adrp @ {adrp_hits}")
+
+          # 4. add_type writes #10
+          _, _, add_insns, _ = bl_targets("add_type")
+          strb_10 = [k for k, ins in enumerate(add_insns) if (ins & 0xffc00000) == 0x39000000 and ((ins >> 10) & 0xfff) == 10]
+          assert strb_10, "add_type missing strb #10(ksu_hidden)"
+          print(f"[OK] 4/8 add_type: strb #10 @ {strb_10}")
+
+          # 5. xxksu_parent_set_selinux_hide writes xxksu_selinux_hide_enabled
+          va_set, _, set_insns, _ = bl_targets("xxksu_parent_set_selinux_hide")
+          set_hits = find_adrp_page(va_set, set_insns, flag_page)
+          assert set_hits, "xxksu_parent_set_selinux_hide missing adrp"
+          print(f"[OK] 5/8 xxksu_parent_set_selinux_hide: adrp @ {set_hits}")
+
+          # 6 & 7. sh_simple_transaction_get checks #6 only, zero legacy symbols
+          _, _, stg_insns, stg_bls = bl_targets("sh_simple_transaction_get")
+          cmp_5 = [k for k, ins in enumerate(stg_insns) if (ins & 0xffc0001f) == 0xf100001f and ((ins >> 10) & 0xfff) == 5]
+          cmp_6 = [k for k, ins in enumerate(stg_insns) if (ins & 0xffc0001f) == 0xf100001f and ((ins >> 10) & 0xfff) == 6]
+          stg_callees = [va_to_sym.get(t, hex(t)) for t in stg_bls]
+          assert cmp_6 and not cmp_5 and "kick_all_cpus_sync" not in stg_callees, f"sh_simple_transaction_get bad: cmp5={cmp_5} cmp6={cmp_6} callees={stg_callees}"
+          for banned in ("do_useless_alloc", "sh_security_context_to_sid_core", "sh_security_context_to_sid_legacy", "sh_security_context_to_sid_gfp"):
+              assert banned not in idx, f"Banned legacy symbol present: {banned}"
+          print(f"[OK] 6-7/8 sh_simple_transaction_get (#6 only, callees={stg_callees}), 0 legacy symbols")
+
+          # 8. while (ksu_vfs_read_hook) loop + NoMount PR #131 lookup_one_len_unlocked
+          va_thr, _, thr_insns, _ = bl_targets("ksu_selinux_hide_init_thread")
+          msleep_va = sym_addr(idx["msleep"])
+          msleep_sites = [k for k, ins in enumerate(thr_insns) if (ins & 0xfc000000) == 0x94000000 and (va_thr + k*4 + (((ins & 0x03ffffff) - ((1<<26) if (ins & (1<<25)) else 0))*4)) == msleep_va]
+          back_branches = []
+          for k, ins in enumerate(thr_insns):
+              if (ins & 0xfc000000) == 0x14000000:
+                  imm = ins & 0x03ffffff
+                  if imm & (1 << 25): back_branches.append(("B", k, k + imm - (1 << 26)))
+              elif (ins & 0x7e000000) == 0x34000000:
+                  imm = (ins >> 5) & 0x7ffff
+                  if imm & (1 << 18): back_branches.append(("CB", k, k + imm - (1 << 19)))
+              elif (ins & 0x7e000000) == 0x36000000:
+                  imm = (ins >> 5) & 0x3fff
+                  if imm & (1 << 13): back_branches.append(("TB", k, k + imm - (1 << 14)))
+              elif (ins & 0xff000010) == 0x54000000:
+                  imm = (ins >> 5) & 0x7ffff
+                  if imm & (1 << 18): back_branches.append(("BC", k, k + imm - (1 << 19)))
+          assert any(msleep_sites and b[2] <= msleep_sites[0] <= b[1] for b in back_branches), "while (ksu_vfs_read_hook) loop missing"
+          assert "nm_dir_lookup_tolerates_cross_sb" not in idx, "Old pre-PR131 NoMount symbol found"
+          _, _, _, nml_bls = bl_targets("nm_dir_lookup")
+          nml_callees = [va_to_sym.get(t, hex(t)) for t in nml_bls]
+          assert "lookup_one_len_unlocked" in nml_callees, f"nm_dir_lookup missing lookup_one_len_unlocked: {nml_callees}"
+          print(f"[OK] 8/8 while (ksu_vfs_read_hook) loop + NoMount PR #131 (lookup_one_len_unlocked)")
+          print("SEMUA 8/8 BUKTI BINER ARM64 LOLOS 100% PADA Image.gz-dtb!")
+          VERIFY_ARM64_PY
+
+      - name: Compile nm (NoMount userspace CLI)
+        run: |
+          set -euo pipefail
+          NM_SRC="kernel/NoMount/userspace/src"
+          test -d "$NM_SRC"
+          mkdir -p nm-src
+          cp "$NM_SRC/nm.c" "$NM_SRC/nm.h" nm-src/
+          if grep -qF '.global _start' nm-src/nm.h; then
+            NM_FLAGS="-nostdlib -static -Os -fno-builtin -Wl,-e,_start"
+          elif grep -qE '^int main\(' nm-src/nm.c; then
+            NM_FLAGS="-static -Os"
+          else
+            echo "ERROR: bentuk sumber nm berubah"
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          ( cd nm-src && aarch64-linux-gnu-gcc $NM_FLAGS -o nm nm.c && aarch64-linux-gnu-strip nm )
+          file nm-src/nm | grep -q 'ARM aarch64'
+          file nm-src/nm | grep -q 'statically linked'
+          test -s nm-src/nm
+
+      - name: Rakit paket AnyKernel3
+        env:
+          KIMG_PATH: ${{ steps.kimg.outputs.path }}
+          KIMG_NAME: ${{ steps.kimg.outputs.name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if git clone --depth=1 -b mt6781 https://github.com/vlxlxlv/AnyKernel3.git AnyKernel3; then
+            AK3_SHA="$(git -C AnyKernel3 rev-parse HEAD)"
+            if [ "$AK3_SHA" != "$AK3_PIN" ]; then
+              git -C AnyKernel3 fetch --depth=1 origin "$AK3_PIN" && git -C AnyKernel3 checkout -q FETCH_HEAD || true
+              AK3_SHA="$(git -C AnyKernel3 rev-parse HEAD)"
+            fi
+            test "$AK3_SHA" = "$AK3_PIN" || { echo "ERROR: AK3 bukan pin ($AK3_PIN)"; exit 1; }
+          else
+            echo "[!] Clone AK3 gagal - fallback ke arsip-sumber (ak3-${AK3_PIN:0:12}.tar.gz)"
+            rm -rf AnyKernel3
+            gh release download arsip-sumber --repo "$GH_REPO" \
+              --pattern "ak3-${AK3_PIN:0:12}.tar.gz" --dir /tmp --clobber
+            mkdir -p AnyKernel3
+            tar -xzf "/tmp/ak3-${AK3_PIN:0:12}.tar.gz" --strip-components=1 -C AnyKernel3
+            rm -f "/tmp/ak3-${AK3_PIN:0:12}.tar.gz"
+          fi
+          test -f AnyKernel3/tools/ak3-core.sh
+          rm -rf AnyKernel3/.git
+
+          cat > AnyKernel3/anykernel.sh <<'ANYKERNEL_SH'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          # begin properties
+          properties() { '
+          kernel.string=Kernel rosemary 4.14.186-perf: xxKSU + SUSFS + NoMount + BBR (dlagia/backupxksu)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=fleur
+          device.name2=miel
+          device.name3=sea
+          device.name4=ocean
+          device.name5=rosemary
+          device.name6=secret
+          device.name7=maltose
+          supported.versions=11.0-14.0
+          supported.patchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          # begin attributes
+          attributes() {
+          set_perm_recursive 0 0 755 644 $ramdisk/*;
+          set_perm_recursive 0 0 750 750 $ramdisk/init* $ramdisk/sbin;
+          } # end attributes
+
+          ## boot shell variables
+          block=/dev/block/by-name/boot;
+          is_slot_device=auto;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          # import functions/variables and setup patching
+          . tools/ak3-core.sh && attributes;
+
+          # boot install
+          dump_boot;
+          write_boot;
+          ## end boot install
+          ANYKERNEL_SH
+
+          cp "$KIMG_PATH" "AnyKernel3/$KIMG_NAME"
+          ZIP="rosemary-xxksu-susfs-nomount-$(date -u +%Y%m%d-%H%M%S).zip"
+          ( cd AnyKernel3 && zip -r9 "../$ZIP" . -x '.git*' )
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          unzip -l "$ZIP" | head -20
+
+      - name: Siapkan ringkasan-log.txt & metadata rilis kernel
+        run: |
+          set -euo pipefail
+          mkdir -p kernel-meta
+          cp -f "$ZIP" "kernel-meta/$ZIP"
+          cp -f /tmp/pins.export kernel-meta/pins.export
+          {
+            printf 'warning\t%s\n' "$(grep -c ' warning: ' /tmp/build.log)"
+            printf 'error\t%s\n' "$(grep -c ' error: ' /tmp/build.log)"
+            printf 'warnings-generated\t%s\n' \
+              "$(grep -oE '[0-9]+ warnings? generated' /tmp/build.log | awk '{s+=$1} END{print s+0}')"
+            printf 'rej\t%s\n' "$(find kernel/patch_rejects -name '*.rej' 2>/dev/null | wc -l)"
+            grep -oE '\[-W[A-Za-z0-9_=+-]+\]' /tmp/build.log | sort | uniq -c |
+              awk '{printf "flag %s\t%s\n", $2, $1}'
+          } | LC_ALL=C sort > kernel-meta/ringkasan-log.txt
+          cat > kernel-meta/kernel-meta.env <<EOF
+          ZIP=${ZIP}
+          KERNEL_SHA=${KERNEL_SHA}
+          KSU_SHA=${KSU_SHA}
+          KSU_VER=${KSU_VER}
+          SUSFS_SHA=${SUSFS_SHA}
+          SUSFS_VER=${SUSFS_VER}
+          NAJIP_SHA=${NAJIP_SHA}
+          NOMOUNT_SHA=${NOMOUNT_SHA}
+          EOF
+          cat kernel-meta/kernel-meta.env
+
+      - name: Ringkasan build kernel
+        if: always()
+        run: |
+          {
+            echo "## Build Kernel Rosemary (4.14.186-perf)"
+            echo ""
+            echo "| Komponen | Nilai |"
+            echo "|---|---|"
+            echo "| Kernel (rosemary-13) | \`${KERNEL_SHA:-?}\` |"
+            echo "| xxKSU (lokal, KSU_VERSION ${KSU_VER:-?}) | \`${KSU_SHA:-?}\` |"
+            echo "| SUSFS (${SUSFS_VER:-v2.4.0} ala Najip + SELinux timing native) | \`${SUSFS_SHA:-?}\` |"
+            echo "| Najip lifecycle 0002 | \`${NAJIP_SHA:-?}\` |"
+            echo "| NoMount PR #131 | \`${NOMOUNT_SHA:-?}\` |"
+            echo "| Verifikasi ARM64 | 8/8 bukti biner \`Image.gz-dtb\` |"
+            echo "| Paket | \`${ZIP:-belum terbentuk}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload paket + kernel mentah + dtbo + nm CLI
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rosemary-kernel-build
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            ${{ env.ZIP }}
+            ${{ steps.kimg.outputs.path }}
+            ${{ steps.kimg.outputs.dtbo }}
+            nm-src/nm
+            kernel/out/.config
+
+      - name: Upload metadata rilis kernel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-release-meta
+          path: kernel-meta/
+
+      - name: Upload log build lengkap (hanya saat gagal)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rosemary-build-log
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            /tmp/build.log
+            kernel/out/.config
+            kernel/patch_rejects/
+
+  # ============================================================
+  # Jobs 3a/3b/3c (Paralel dengan build-kernel):
+  # Build ksud + Manager APK arm64-v8a non-GKI (v2-only dummy.keystore)
+  # ============================================================
+  build-ksud:
+    needs: gerbang
+    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_manager != '0' }}
+    uses: ./.github/workflows/ksud.yml
+    with:
+      target: aarch64-linux-android
+      pack_lkm: false
+      pack_ksuinit: false
+
+  build-manager:
+    needs: gerbang
+    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_manager != '0' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ./manager
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Tulis konfigurasi signing (dummy.keystore)
+        run: |
+          {
+            echo KEYSTORE_PASSWORD='password'
+            echo KEY_ALIAS='alias'
+            echo KEY_PASSWORD='password'
+            echo KEYSTORE_FILE='dummy.keystore'
+          } >> gradle.properties
+
+      - name: Setup Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Terima lisensi Android SDK
+        run: |
+          if [ -x "${ANDROID_HOME:-}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Bangun APK release dengan Gradle
+        run: ./gradlew clean assembleRelease --stacktrace
+
+      - name: Upload APK Gradle mentah
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manager-gradle
+          path: manager/app/build/outputs/apk/release/*.apk
+
+      - name: Upload R8 mappings
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mappings
+          path: manager/app/build/outputs/mapping/release/
+
+  repack-manager:
+    needs: [gerbang, build-manager, build-ksud]
+    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_manager != '0' && needs.build-manager.result == 'success' && needs.build-ksud.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Setup NDK (llvm-strip)
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        id: setup-ndk
+        with:
+          ndk-version: r29
+
+      - name: Download APK Gradle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: manager-gradle
+          path: artifacts/manager-gradle
+
+      - name: Download ksud aarch64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ksud-aarch64-linux-android
+          path: artifacts/ksud-aarch64-linux-android
+
+      - name: Siapkan APK dan ksud
+        run: |
+          set -euo pipefail
+          mkdir -p manager/app/build/outputs/apk/release target/aarch64-linux-android/release
+          APK=$(find artifacts/manager-gradle -type f -name "*.apk" | head -n 1)
+          test -s "$APK"
+          cp -f "$APK" manager/app/build/outputs/apk/release/
+          ARM64_KSUD=$(find artifacts/ksud-aarch64-linux-android -type f -name ksud | head -n 1)
+          test -s "$ARM64_KSUD"
+          cp -f "$ARM64_KSUD" target/aarch64-linux-android/release/ksud
+
+      - name: Repack APK arm64-v8a non-GKI & tanda tangan v2-only
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          python3 repack_apk.py repack \
+            -b release \
+            -t release \
+            -a arm64-v8a \
+            -K manager/dummy.keystore \
+            -A alias \
+            -P password \
+            -S password \
+            --strip
+
+      - name: Verifikasi signature v2-only, ABI, nama berkas Downloader.kt & sinkronisasi kernel
+        run: |
+          set -euo pipefail
+          APKS=(dist/*.apk)
+          test "${#APKS[@]}" = "1" || { echo "ERROR: diharapkan 1 APK di dist/, ketemu ${#APKS[@]}"; exit 1; }
+          APK="${APKS[0]}"
+          APK_BASE="$(basename "$APK")"
+          echo "APK: $APK_BASE ($(stat -c%s "$APK") byte)"
+
+          # Pastikan nama APK cocok regex Downloader.kt: Regex("v(.+?)_(\\d+)-")
+          printf '%s' "$APK_BASE" | grep -qE '^KernelSU_v.+_[0-9]+-.*\.apk$' || {
+            echo "ERROR: nama APK '$APK_BASE' tidak cocok regex Downloader.kt (v<ver>_<code>-)"
+            exit 1
+          }
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)
+          AAPT2=$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1)
+          test -x "$APKSIGNER" && test -x "$AAPT2"
+
+          VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK")
+          printf '%s\n' "$VERIFY_OUT"
+          printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): false"
+          printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+          printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): false"
+          EXPECTED_HASH="4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
+          printf '%s\n' "$VERIFY_OUT" | grep -qE "(Signer #1|V2 Signer:) certificate SHA-256 digest: ${EXPECTED_HASH}"
+
+          # Parser biner APK Sig Block 42 identik dengan kernel/manager/apk_sign.c
+          python3 - "$APK" "$EXPECTED_HASH" <<'VERIFY_V2_PY'
+          import hashlib, struct, sys, zipfile
+
+          apk_path, expected_hash = sys.argv[1], sys.argv[2]
+          expected_size = 0x363
+          data = open(apk_path, "rb").read()
+          fsize = len(data)
+
+          eocd = None
+          for i in range(0x10000):
+              pos = fsize - i - 2
+              if pos < 20: break
+              if struct.unpack_from("<H", data, pos)[0] == i:
+                  if struct.unpack_from("<I", data, pos - 20)[0] == 0x06054B50:
+                      eocd = pos - 20
+                      break
+          assert eocd is not None, "EOCD tidak ditemukan"
+          if eocd >= 20:
+              assert struct.unpack_from("<I", data, eocd - 20)[0] != 0x07064B50, "ZIP64 ditolak apk_sign.c"
+
+          cd_size, cd_offset = struct.unpack_from("<II", data, eocd + 12)
+          assert cd_offset + cd_size == eocd and cd_offset >= 0x20, "Central directory tidak valid"
+
+          pairs_end = cd_offset - 0x18
+          blk_size = struct.unpack_from("<Q", data, pairs_end)[0]
+          assert data[pairs_end + 8 : pairs_end + 24] == b"APK Sig Block 42", "Magic bukan APK Sig Block 42"
+          head_off = cd_offset - blk_size - 8
+          assert struct.unpack_from("<Q", data, head_off)[0] == blk_size, "Header != footer"
+
+          pos = head_off + 8
+          v2_blocks = 0; cert_ok = False
+          while pos < pairs_end:
+              pair_len = struct.unpack_from("<Q", data, pos)[0]; pos += 8
+              pair_end = pos + pair_len
+              blk_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
+              if blk_id == 0x7109871A:
+                  v2_blocks += 1
+                  for _ in range(4):
+                      ln = struct.unpack_from("<I", data, pos)[0]; pos += 4
+                  pos += ln
+                  pos += 4
+                  cert_len = struct.unpack_from("<I", data, pos)[0]; pos += 4
+                  cert = data[pos : pos + cert_len]
+                  sha = hashlib.sha256(cert).hexdigest()
+                  assert cert_len == expected_size, f"Ukuran cert {hex(cert_len)} != {hex(expected_size)}"
+                  assert sha == expected_hash, f"SHA256 cert {sha} != {expected_hash}"
+                  cert_ok = True
+              elif blk_id != 0x42726577:
+                  raise AssertionError(f"Unexpected signature block id: {hex(blk_id)}")
+              pos = pair_end
+          assert v2_blocks == 1 and cert_ok
+
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              libs = sorted(n for n in zf.namelist() if n.startswith("lib/"))
+          arches = sorted({n.split("/")[1] for n in libs if len(n.split("/")) >= 3})
+          assert arches == ["arm64-v8a"], f"ABI harus arm64-v8a saja, aktual: {arches}"
+          for req in ("lib/arm64-v8a/libksud.so", "lib/arm64-v8a/libkernelsu.so", "lib/arm64-v8a/libadbroot.so"):
+              assert req in libs, f"Hilang dari APK: {req}"
+          print(f"OK: APK Sig Block 42 lolos (0x363 / {expected_hash[:16]}...), libs={libs}")
+          VERIFY_V2_PY
+
+          BADGING=$("$AAPT2" dump badging "$APK")
+          PKG=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)
+          VER_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)
+          VER_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)
+          KPKG=$(sed -n 's/^KSU_PACKAGE_NAME := //p' kernel/Makefile | head -n 1)
+          KVER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
+          MIN_KVER=$(grep -oE 'MINIMAL_SUPPORTED_KERNEL = [0-9]+' manager/app/src/main/java/me/weishu/kernelsu/Natives.kt | awk '{print $3}')
+          KUAPI=$(grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' kernel/include/uapi/supercall.h | awk '{print $2}')
+          MUAPI=$(grep -oE 'KERNEL_SU_UAPI_VERSION = [0-9]+' uapi/supercall.h | awk '{print $3}')
+
+          test "$PKG" = "$KPKG"
+          test "$KVER" -ge "$MIN_KVER"
+          test "$KUAPI" = "$MUAPI"
+          grep -qF 'check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549")' kernel/manager/apk_sign.c
+
+          cat > dist/manager-meta.env <<EOF
+          APK_NAME=${APK_BASE}
+          APK_SIZE=$(stat -c%s "$APK")
+          PKG=${PKG}
+          VER_CODE=${VER_CODE}
+          VER_NAME=${VER_NAME}
+          KVER=${KVER}
+          KUAPI=${KUAPI}
+          EOF
+          cat dist/manager-meta.env
+
+      - name: Upload artefak Manager
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manager
+          path: |
+            dist/*.apk
+            dist/manager-meta.env
+
+  # ============================================================
+  # Job 4: Terbitkan SATU GitHub Release terpadu (.zip + .apk + ksud +
+  #        SHA256SUMS.txt + ringkasan-log.txt) + Banding log titik-*
+  # ============================================================
+  terbit-rilis:
+    needs: [gerbang, build-kernel, build-ksud, build-manager, repack-manager]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.gerbang.result == 'success' &&
+        needs.gerbang.outputs.lanjut == '1' &&
+        (needs.gerbang.outputs.build_kernel != '1' || needs.build-kernel.result == 'success') &&
+        (needs.gerbang.outputs.build_manager != '1' || (needs.build-ksud.result == 'success' && needs.build-manager.result == 'success' && needs.repack-manager.result == 'success'))
+      }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout (pins.env & metadata versi)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Download artefak kernel
+        if: ${{ needs.gerbang.outputs.build_kernel == '1' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernel-release-meta
+          path: staged/kernel
+
+      - name: Download artefak Manager
+        if: ${{ needs.gerbang.outputs.build_manager == '1' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: manager
+          path: staged/manager
+
+      - name: Download artefak ksud
+        if: ${{ needs.gerbang.outputs.build_manager == '1' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ksud-aarch64-linux-android
+          path: staged/ksud
+
+      - name: Rakit aset lengkap & terbitkan Release terpadu
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILT_KERNEL: ${{ needs.gerbang.outputs.build_kernel }}
+          BUILT_MANAGER: ${{ needs.gerbang.outputs.build_manager }}
+          PREV_TAG: ${{ needs.gerbang.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # ---- 1. Kumpulkan aset kernel (.zip + ringkasan-log.txt) ----
+          if [ "$BUILT_KERNEL" = "1" ]; then
+            # shellcheck disable=SC1091
+            source staged/kernel/kernel-meta.env
+            cp -f "staged/kernel/${ZIP}" "release-assets/${ZIP}"
+            cp -f staged/kernel/ringkasan-log.txt release-assets/ringkasan-log.txt
+            cp -f staged/kernel/pins.export /tmp/pins.export
+            KERNEL_MODE="dibangun baru"
+          else
+            test -n "$PREV_TAG" || { echo "ERROR: PREV_TAG kosong saat mewariskan kernel"; exit 1; }
+            gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "rosemary-*.zip" --dir release-assets --clobber
+            gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "ringkasan-log.txt" --dir release-assets --clobber || true
+            ZIP=$(basename "$(find release-assets -maxdepth 1 -type f -name 'rosemary-*.zip' | head -n 1)")
+            test -s "release-assets/${ZIP}"
+            tr -d '\r' < pins.env | grep -E '^[A-Z0-9_]+=[0-9a-f]{40}$' > /tmp/pins.export
+            KERNEL_SHA=$(grep '^KERNEL_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
+            KSU_SHA="${GITHUB_SHA:0:9}"
+            KSU_VER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
+            SUSFS_SHA=$(grep '^SUSFS_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
+            SUSFS_VER="v2.4.0"
+            NAJIP_SHA=$(grep '^NAJIP_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
+            NOMOUNT_SHA=$(grep '^NOMOUNT_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
+            KERNEL_MODE="diwariskan dari \`${PREV_TAG}\`"
+          fi
+
+          # ---- 2. Kumpulkan aset Manager (.apk + ksud-aarch64-linux-android) ----
+          if [ "$BUILT_MANAGER" = "1" ]; then
+            # shellcheck disable=SC1091
+            source staged/manager/manager-meta.env
+            cp -f "staged/manager/${APK_NAME}" "release-assets/${APK_NAME}"
+            cp -f staged/ksud/ksud release-assets/ksud-aarch64-linux-android
+            MANAGER_MODE="dibangun baru (\`${VER_NAME}\` / \`${VER_CODE}\`)"
+          else
+            test -n "$PREV_TAG" || { echo "ERROR: PREV_TAG kosong saat mewariskan Manager"; exit 1; }
+            gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "KernelSU_*.apk" --dir release-assets --clobber
+            gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "ksud-aarch64-linux-android" --dir release-assets --clobber
+            APK_NAME=$(basename "$(find release-assets -maxdepth 1 -type f -name 'KernelSU_*.apk' | head -n 1)")
+            test -s "release-assets/${APK_NAME}"
+            test -s "release-assets/ksud-aarch64-linux-android"
+            # Re-verifikasi biner APK Sig Block 42 + ABI pada APK warisan
+            python3 - "release-assets/${APK_NAME}" <<'REVERIFY_APK_PY'
+          import hashlib, re, struct, sys, zipfile
+          apk = sys.argv[1]
+          assert re.search(r"v(.+?)_(\d+)-", apk), f"Nama APK warisan tidak cocok regex Downloader.kt: {apk}"
+          data = open(apk, "rb").read()
+          fsize = len(data)
+          eocd = None
+          for i in range(0x10000):
+              pos = fsize - i - 2
+              if pos < 20: break
+              if struct.unpack_from("<H", data, pos)[0] == i and struct.unpack_from("<I", data, pos - 20)[0] == 0x06054B50:
+                  eocd = pos - 20; break
+          assert eocd is not None
+          cd_size, cd_offset = struct.unpack_from("<II", data, eocd + 12)
+          pairs_end = cd_offset - 0x18
+          blk_size = struct.unpack_from("<Q", data, pairs_end)[0]
+          assert data[pairs_end + 8 : pairs_end + 24] == b"APK Sig Block 42"
+          pos = cd_offset - blk_size
+          ok = False
+          while pos < pairs_end:
+              pair_len = struct.unpack_from("<Q", data, pos)[0]; pos += 8
+              pair_end = pos + pair_len
+              blk_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
+              if blk_id == 0x7109871A:
+                  for _ in range(4): ln = struct.unpack_from("<I", data, pos)[0]; pos += 4
+                  pos += ln + 4
+                  cert_len = struct.unpack_from("<I", data, pos)[0]; pos += 4
+                  cert = data[pos : pos + cert_len]
+                  assert cert_len == 0x363
+                  assert hashlib.sha256(cert).hexdigest() == "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
+                  ok = True
+              pos = pair_end
+          assert ok, "APK warisan gagal verifikasi v2 0x363"
+          with zipfile.ZipFile(apk, "r") as zf:
+              arches = sorted({n.split("/")[1] for n in zf.namelist() if n.startswith("lib/") and len(n.split("/")) >= 3})
+          assert arches == ["arm64-v8a"]
+          print(f"OK: APK warisan terverifikasi ulang ({apk})")
+          REVERIFY_APK_PY
+            KUAPI=$(grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' kernel/include/uapi/supercall.h | awk '{print $2}')
+            MANAGER_MODE="diwariskan & terverifikasi ulang dari \`${PREV_TAG}\`"
+          fi
+
+          # ---- 3. Hitung SHA256SUMS.txt terpadu ----
+          ( cd release-assets && sha256sum "$ZIP" "$APK_NAME" "ksud-aarch64-linux-android" > SHA256SUMS.txt )
+          cat release-assets/SHA256SUMS.txt
+
+          # ---- 4. Terbitkan Release terpadu ----
+          TAG="build-$(date -u +%Y%m%d-%H%M%S)"
+          REL_UJI=()
+          if [ "$GITHUB_REF" != "refs/heads/final" ]; then
+            REL_UJI=(--prerelease --latest=false)
+          fi
+
+          {
+            if [ "$GITHUB_REF" != "refs/heads/final" ]; then
+              printf '> **BUILD UJI cabang `%s`** (prerelease). Rilis `final` tetap jadi "Latest".\n\n' "$GITHUB_REF_NAME"
+            fi
+            printf '## Rilis Terpadu Rosemary Kernel + xxKSU Manager (`%s`)\n\n' "$TAG"
+            printf 'Dibangun dari commit `%s` (satu repo terpadu `dlagia/backupxksu`).\n\n' "${GITHUB_SHA:0:9}"
+            printf '| Bagian | Versi / Commit | Status |\n|---|---|---|\n'
+            printf '| **Kernel AnyKernel3** | `%s` (`4.14.186-perf`, 8/8 bukti ARM64) | %s |\n' "$ZIP" "$KERNEL_MODE"
+            printf '| **Manager APK** | `%s` (`me.weishu.kernelsu`, `arm64-v8a`, v2-only `0x363`) | %s |\n' "$APK_NAME" "$MANAGER_MODE"
+            printf '| **xxKSU** | `%s` (`KSU_VERSION=%s`, UAPI v`%s`) | pohon repo ini |\n' "$KSU_SHA" "$KSU_VER" "${KUAPI:-6}"
+            printf '| **Kernel source** | `rosemary-13` @ `%s` (4.14.357 LTS OpenELA) | di-PIN |\n' "$KERNEL_SHA"
+            printf '| **SUSFS** | `%s` @ `%s` (ala Najip + filter SELinux native A-B) | di-PIN |\n' "$SUSFS_VER" "$SUSFS_SHA"
+            printf '| **Najip lifecycle 0002** | `%s` (+ perbaikan `TIF_PROC_UMOUNTED`) | di-PIN |\n' "$NAJIP_SHA"
+            printf '| **NoMount** | `%s` (PR #131 `lookup_one_len_unlocked`) | di-PIN |\n' "$NOMOUNT_SHA"
+            printf '\n<details><summary>Ketujuh pin eksternal yang mengunci build ini</summary>\n\n```\n'
+            cat /tmp/pins.export
+            printf '```\n\nCommit terpadu: `%s`.\n</details>\n' "$GITHUB_SHA"
+            printf '\n### SHA-256\n\n```\n'
+            cat release-assets/SHA256SUMS.txt
+            printf '```\n'
+            printf '\n### Panduan singkat pasang\n\n'
+            printf -- '1. Pasang **`%s`** di HP (update in-place aman, signature `0x363` / `4359c171...` cocok `apk_sign.c`).\n' "$APK_NAME"
+            printf -- '2. Flash **`%s`** lewat TWRP / KernelSU (format AnyKernel3, langsung flash tanpa ekstrak).\n' "$ZIP"
+            printf -- '3. Setelah boot normal, tandai lewat Actions -> **Tandai terbukti boot**.\n'
+            printf -- '- Run CI: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > /tmp/notes.md
+
+          ASSETS=("release-assets/$ZIP" "release-assets/$APK_NAME" "release-assets/ksud-aarch64-linux-android" "release-assets/SHA256SUMS.txt")
+          if [ -s release-assets/ringkasan-log.txt ]; then
+            ASSETS+=("release-assets/ringkasan-log.txt")
+          fi
+
+          gh release create "$TAG" "${ASSETS[@]}" "${REL_UJI[@]}" \
+            --title "$TAG" --notes-file /tmp/notes.md --target "$GITHUB_SHA"
+
+          # ---- 5. Banding log dengan titik terbukti boot terbaru ----
+          if [ -s release-assets/ringkasan-log.txt ]; then
+            R="release-assets/ringkasan-log.txt"
+            TITIK=$(gh api "repos/${GH_REPO}/git/matching-refs/tags/titik-" --jq '.[].ref' 2>/dev/null |
+                      sed 's#^refs/tags/##' | grep -E '^titik-[0-9]{8}-[0-9]{6}$' | LC_ALL=C sort | tail -n1 || true)
+            {
+              printf '\n### Banding log dengan titik terbukti boot\n\n'
+              if [ -z "$TITIK" ]; then
+                printf 'Belum ada tag `titik-*` di repo ini. Setelah diflash dan boot normal, tekan **Tandai terbukti boot** dengan tag `%s`.\n' "$TAG"
+              elif ! gh release download "build-${TITIK#titik-}" --repo "$GH_REPO" -p ringkasan-log.txt -O /tmp/titik.txt --clobber 2>/dev/null; then
+                printf 'Rilis titik `build-%s` belum punya `ringkasan-log.txt`.\n' "${TITIK#titik-}"
+              else
+                cut -f1 /tmp/titik.txt "$R" | LC_ALL=C sort -u > /tmp/kunci
+                total=0; sama=0; baris=""
+                while IFS= read -r k; do
+                  [ -n "$k" ] || continue
+                  lama=$(awk -F'\t' -v k="$k" '$1==k {print $2}' /tmp/titik.txt); lama=${lama:-0}
+                  baru=$(awk -F'\t' -v k="$k" '$1==k {print $2}' "$R"); baru=${baru:-0}
+                  total=$((total + 1))
+                  if [ "$lama" = "$baru" ]; then sama=$((sama + 1)); continue; fi
+                  if [ "$baru" -gt "$lama" ]; then v='**NAIK**'; else v='turun'; fi
+                  baris="${baris}| \`${k}\` | ${lama} | ${baru} | ${v} |"$'\n'
+                done < /tmp/kunci
+                printf 'Pembanding: `%s` (rilis `build-%s`).\n\n' "$TITIK" "${TITIK#titik-}"
+                if [ -z "$baris" ]; then
+                  printf '**SAMA** - %s dari %s bagian identik dengan titik terbukti boot.\n' "$sama" "$total"
+                else
+                  printf '%s dari %s bagian sama. Yang berbeda:\n\n| bagian | titik | rilis ini | vonis |\n|---|---:|---:|---|\n%s' "$sama" "$total" "$baris"
+                fi
+              fi
+            } > /tmp/banding.md
+            cat /tmp/banding.md >> /tmp/notes.md
+            gh release edit "$TAG" --notes-file /tmp/notes.md || true
+          fi
+
+          URL="$(gh release view "$TAG" --json url --jq .url)"
+          {
+            echo "## Rilis Terpadu Terbit: \`$TAG\`"
+            echo ""
+            echo "- Halaman rilis: $URL"
+            echo "- Kernel zip: \`$ZIP\`"
+            echo "- Manager APK: \`$APK_NAME\`"
+            if [ -s /tmp/banding.md ]; then cat /tmp/banding.md; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================
+  # Job 5: Arsipkan 6 pin eksternal non-clang ke rilis arsip-sumber
+  # ============================================================
+  arsip:
+    needs: [gerbang, terbit-rilis]
+    if: ${{ !cancelled() && needs.terbit-rilis.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Arsipkan source 6 pin eksternal ke arsip-sumber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          REL=arsip-sumber
+          if ! gh release view "$REL" >/dev/null 2>&1; then
+            printf '%s\n' \
+              'Arsip otomatis seluruh source pin eksternal yang pernah dibangun hijau.' \
+              'Nama aset = komponen + 12 huruf awal SHA (`*.tar.gz`).' \
+              'Source xxKSU tersimpan langsung di riwayat git repo ini.' \
+              '' \
+              'Jangan hapus rilis ini. Cara pemakaian darurat ada di PANDUAN.md.' > /tmp/arsip-notes.md
+            gh release create "$REL" --prerelease --latest=false \
+              --title "Arsip source ter-pin (jangan dihapus)" \
+              --notes-file /tmp/arsip-notes.md --target "$GITHUB_SHA" || {
+                echo "::warning::gagal membuat rilis $REL - arsip dilewati"; exit 0; }
+          fi
+          ADA=$(gh release view "$REL" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          mkdir -p /tmp/arsip
+          gagal=0
+          SUDAH=''
+          printf '## Arsip source eksternal\n\n| pin | SHA | aset | hasil |\n|---|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+          while IFS=';' read -r VAR REPO NAMA; do
+            SHA=$(tr -d '\r' < pins.env | grep -E "^${VAR}=[0-9a-f]{40}$" | cut -d= -f2 | head -n1)
+            if [ -z "$SHA" ]; then
+              echo "::warning::$VAR tidak terbaca dari pins.env"; gagal=1; continue
+            fi
+            if printf '%s\n' "$SUDAH" | grep -qxF "${REPO}@${SHA}"; then
+              printf '| %s | `%s` | - | sama dengan pin di atas |\n' "$VAR" "${SHA:0:9}" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            SUDAH="${SUDAH}${REPO}@${SHA}"$'\n'
+            ASET="${NAMA}-${SHA:0:12}.tar.gz"
+            if printf '%s\n' "$ADA" | grep -qxF "$ASET"; then
+              printf '| %s | `%s` | `%s` | sudah ada |\n' "$VAR" "${SHA:0:9}" "$ASET" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            F="/tmp/arsip/$ASET"
+            if curl -fsSL --retry 3 -o "$F" "https://codeload.github.com/${REPO}/tar.gz/${SHA}" && \
+               tar -tzf "$F" >/dev/null 2>&1 && \
+               gh release upload "$REL" "$F"; then
+              printf '| %s | `%s` | `%s` | **diunggah** (%s byte) |\n' "$VAR" "${SHA:0:9}" "$ASET" "$(stat -c %s "$F")" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::$VAR ${SHA:0:9} dari $REPO gagal diarsip"
+              printf '| %s | `%s` | `%s` | **GAGAL** |\n' "$VAR" "${SHA:0:9}" "$ASET" >> "$GITHUB_STEP_SUMMARY"
+              gagal=1
+            fi
+            rm -f "$F"
+          done <<'DAFTAR'
+          KERNEL_PIN;dlagia/android_kernel_xiaomi_rosemary;kernel
+          SUSFS_PIN;JackA1ltman/NonGKI_Kernel_Build_2nd;susfs
+          NAJIP_PIN;Najip/KernelSU_SUSFS_Samsung_SM-A325X;najip
+          NOMOUNT_PIN;maxsteeel/nomount;nomount
+          NOMOUNT_LOADER_PIN;maxsteeel/nomount;nomount-loader
+          AK3_PIN;vlxlxlv/AnyKernel3;ak3
+          DAFTAR
+          if [ "$gagal" = 1 ]; then
+            printf '\nAda pin yang gagal diarsip - lihat peringatan kuning di atas.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 0

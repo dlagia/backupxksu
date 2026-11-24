@@ -1,0 +1,33 @@
+# dlagia/backupxksu (All-in-One: Kernel Rosemary + xxKSU Manager)
+
+Repositori mandiri terpadu untuk membangun **Kernel Xiaomi Rosemary** (Redmi Note 10S / MT6785, Linux `4.14.357` LTS OpenELA dengan `uname -r` `4.14.186-perf`) **dan** **xxKSU Manager APK** (`arm64-v8a` non-GKI) dalam **satu pipeline GitHub Actions paralel** dan **satu halaman GitHub Releases** yang selalu sinkron.
+
+## Fitur Utama
+
+- **xxKSU murni** (cabang `final`, berbasis HEAD terakhir `backslashxx/KernelSU` `9a02a5c1e`): mode `CONFIG_KSU_TAMPER_SYSCALL_TABLE=y` + `CONFIG_KSU_LSM_SECURITY_HOOKS=y`, tanpa hook manual dan tanpa BakaSU.
+- **SUSFS v2.4.0 ala Najip**: patch kernel 4.14 `JackA1ltman/NonGKI_Kernel_Build_2nd` + glue parent-kernel + 6 hook lifecycle `0002-susfs-lifecycle-calls.patch` + perbaikan `TIF_PROC_UMOUNTED` untuk setup NoMount.
+- **Penyaringan tipe SELinux native**: menandai tipe baru dari `add_type()` lewat `type_datum.ksu_hidden` dan menyaringnya langsung di `security/selinux/ss/services.c:string_to_context_struct()` — bebas deteksi timing A-B Duck Detector (`/sys/fs/selinux/context` & `/proc/self/attr/current`) dan melewati race boot `ksu_vfs_read_hook`.
+- **NoMount (`CONFIG_NOMOUNT=y`)**: driver PR #131 (`lookup_one_len_unlocked`) + CLI statis `nm`.
+- **Optimasi & keamanan 4.14**: BBR + `fq`, `vm_swappiness=100` (`0644`), zram `lz4`, tambalan CVE-2026-43499 (`rtmutex`) dan `WARN flush_work` (`blk-core`).
+- **Manager APK `arm64-v8a` non-GKI terverifikasi otomatis**: `me.weishu.kernelsu`, UAPI v6, `KSU_VERSION=32733`, tanda tangan v2-only `dummy.keystore` (`0x363` / `4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549`) cocok langsung dengan `kernel/manager/apk_sign.c`.
+- **Pengamanan mandiri di CI**:
+  - **8/8 verifikasi kode mesin ARM64** langsung pada `Image.gz-dtb` sebelum rilis terbit.
+  - **Pemantauan pin harian** (`Pantau pin upstream`), tombol 1-klik **Naikkan pin**, **Tandai terbukti boot**, **Kembali ke titik**, **Audit & Cek Kesehatan Mandiri**, pembersih mingguan **Bersihkan**, dan cadangan otomatis **`arsip-sumber`**.
+
+## Cara Unduh & Pasang
+
+Buka halaman **[Releases](https://github.com/dlagia/backupxksu/releases)** dan pilih rilis `Latest` (atau yang berjudul `TERBUKTI BOOT - ...`). Setiap rilis berisi sekaligus:
+
+1. `KernelSU_v*.apk` — pasang langsung di HP.
+2. `rosemary-xxksu-susfs-nomount-*.zip` — flash langsung lewat TWRP / KernelSU (format AnyKernel3, tidak perlu ekstrak).
+3. `ksud-aarch64-linux-android` & `SHA256SUMS.txt` & `ringkasan-log.txt`.
+
+Panduan lengkap operasional mandiri (tanpa bantuan AI): baca **[PANDUAN.md](PANDUAN.md)**.
+
+## Kredit & Lisensi
+
+- **backslashxx** — kode dasar xxKSU (`KernelSU`).
+- **[Najip](https://github.com/Najip/KernelSU_SUSFS_Samsung_SM-A325X)** — arsitektur glue parent-kernel SUSFS di atas xxKSU & `0002-susfs-lifecycle-calls.patch` (GPL-2.0).
+- **JackA1ltman**, **simonpunk (SUSFS)**, **maxsteeel (NoMount)**, **kdrag0n (proton-clang)**, **vlxlxlv (AnyKernel3)**.
+
+Lisensi: **GPL-2.0-only** (lihat [LICENSE](LICENSE)).

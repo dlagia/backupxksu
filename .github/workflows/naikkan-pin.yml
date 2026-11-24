@@ -1,0 +1,292 @@
+# ============================================================
+# Naikkan pin - tombol pengubah pins.env dengan triase otomatis.
+#
+# Hanya berjalan jika ditekan manual (workflow_dispatch).
+# Menolak otomatis kenaikan yang menyentuh berkas sensitif (kecuali paksa=true),
+# menolak mutlak SHA yang dikunci baris '# TAHAN' di pins.env, menyegarkan
+# laporan pin-watch.yml, dan memanggil build-all.yml (mode kernel-saja:
+# membangun kernel baru lalu menggabungkannya dengan Manager APK yang sudah
+# terverifikasi sinkron dalam satu rilis terpadu).
+# ============================================================
+name: Naikkan pin
+
+on:
+  workflow_dispatch:
+    inputs:
+      komponen:
+        description: 'Pin eksternal mana yang dinaikkan'
+        required: true
+        type: choice
+        options:
+          - 'SUSFS'
+          - 'Najip lifecycle'
+          - 'NoMount driver'
+          - 'NoMount loader'
+          - 'source kernel'
+          - 'AnyKernel3'
+          - 'proton-clang'
+      sha:
+        description: 'SHA tujuan (40 hex) - kosongkan untuk memakai HEAD upstream'
+        required: false
+        type: string
+        default: ''
+      bangun:
+        description: 'Langsung bangun kernel & terbitkan rilis terpadu setelah pin naik'
+        type: boolean
+        default: true
+      paksa:
+        description: 'PAKSA walau menyentuh file sensitif (hanya kalau sudah diaudit)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # menulis pins.env
+  actions: write    # memanggil pin-watch.yml & build-all.yml
+
+concurrency:
+  group: naikkan-pin
+  cancel-in-progress: false
+
+jobs:
+  naikkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Triase lalu tulis pins.env
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KOMPONEN: ${{ inputs.komponen }}
+          SHA_MINTA: ${{ inputs.sha }}
+          PAKSA: ${{ inputs.paksa }}
+        run: |
+          set -euo pipefail
+
+          # Kembaran tabel KOMPONEN di pin-watch.yml (7 pin eksternal).
+          case "$KOMPONEN" in
+            'source kernel')   BARIS='KERNEL_PIN;dlagia/android_kernel_xiaomi_rosemary;rosemary-13;.' ;;
+            'SUSFS')           BARIS='SUSFS_PIN;JackA1ltman/NonGKI_Kernel_Build_2nd;mainline;^Patches/Patch/susfs_patch_to_4\.14\.patch$' ;;
+            'Najip lifecycle') BARIS='NAJIP_PIN;Najip/KernelSU_SUSFS_Samsung_SM-A325X;main;^patches/kernelsu/0002-susfs-lifecycle-calls\.patch$' ;;
+            'NoMount driver')  BARIS='NOMOUNT_PIN;maxsteeel/nomount;dev;^(kernel/src/|userspace/src/)' ;;
+            'NoMount loader')  BARIS='NOMOUNT_LOADER_PIN;maxsteeel/nomount;master;^kernel/setup\.sh' ;;
+            'proton-clang')    BARIS='CLANG_PIN;kdrag0n/proton-clang;master;.' ;;
+            'AnyKernel3')      BARIS='AK3_PIN;vlxlxlv/AnyKernel3;mt6781;^(tools/|META-INF/|ramdisk/)' ;;
+            *) echo "ERROR: komponen tak dikenal: $KOMPONEN"; exit 1 ;;
+          esac
+          IFS=';' read -r NAMA REPO REF SENSITIF <<< "$BARIS"
+
+          if [ "$(tr -d '\r' < pins.env | wc -c)" != "$(wc -c < pins.env)" ]; then
+            echo "ERROR: pins.env berakhiran CRLF. Normalkan ke LF lalu jalankan lagi."
+            exit 1
+          fi
+
+          N_LAMA="$(grep -cE "^${NAMA}=[0-9a-f]{40}$" pins.env || true)"
+          test "$N_LAMA" = "1" || {
+            echo "ERROR: $NAMA muncul $N_LAMA kali di pins.env (wajib persis 1)"
+            exit 1
+          }
+          LAMA="$(grep -oE "^${NAMA}=[0-9a-f]{40}$" pins.env | cut -d= -f2)"
+
+          if [ -n "$SHA_MINTA" ]; then
+            echo "$SHA_MINTA" | grep -qE '^[0-9a-f]{40}$' \
+              || { echo "ERROR: '$SHA_MINTA' bukan SHA 40 hex huruf kecil"; exit 1; }
+            BARU="$(gh api "repos/$REPO/commits/$SHA_MINTA" --jq .sha 2>/dev/null || true)"
+          else
+            BARU="$(gh api "repos/$REPO/commits/$REF" --jq .sha 2>/dev/null || true)"
+          fi
+          printf '%s' "$BARU" | grep -qE '^[0-9a-f]{40}$' || {
+            echo "ERROR: gagal mengambil SHA tujuan dari $REPO@${SHA_MINTA:-$REF}."
+            echo "       jawaban API: ${BARU:0:120}"
+            exit 1
+          }
+
+          if [ -n "$SHA_MINTA" ]; then
+            CMP_CABANG="$(gh api "repos/$REPO/compare/$BARU...$REF" 2>/dev/null || true)"
+            ST_CABANG="$(echo "$CMP_CABANG" | jq -r '.status // empty' 2>/dev/null || true)"
+            MUNDUR_CABANG="$(echo "$CMP_CABANG" | jq -r '.behind_by // empty' 2>/dev/null || true)"
+            if { [ "$ST_CABANG" = "ahead" ] || [ "$ST_CABANG" = "identical" ]; } \
+               && [ "$MUNDUR_CABANG" = "0" ]; then
+              echo "cabang   : $BARU terkandung di $REPO@$REF ($ST_CABANG)"
+            elif [ "$PAKSA" != "true" ]; then
+              echo ""
+              echo "DITOLAK: $BARU TIDAK terkandung di cabang $REPO@$REF"
+              echo "  (status '${ST_CABANG:-tak terbaca}', behind_by '${MUNDUR_CABANG:-?}')."
+              echo "Kalau memang disengaja dan sudah diaudit, jalankan ulang dengan paksa = true."
+              exit 1
+            else
+              echo "PAKSA aktif - $BARU tidak terkandung di $REF (status '${ST_CABANG:-tak terbaca}'), diteruskan."
+            fi
+          fi
+
+          # Penjaga # TAHAN: menolak tanpa peduli paksa.
+          grep -E "^# TAHAN [A-Za-z0-9_-]+ [0-9a-f]{40}([[:space:]].*)?$" pins.env \
+            > /tmp/baris_tahan.txt || true
+          TAHAN=""
+          RELASI=""
+          while read -r BARIS_TAHAN; do
+            [ -n "$BARIS_TAHAN" ] || continue
+            SHA_TAHAN="$(printf '%s' "$BARIS_TAHAN" | grep -oE '[0-9a-f]{40}' | head -1)"
+            if [ "$SHA_TAHAN" = "$BARU" ]; then
+              TAHAN="$BARIS_TAHAN"
+              RELASI="SHA tujuan PERSIS SHA yang ditahan"
+              break
+            fi
+            CMP_TAHAN="$(gh api "repos/$REPO/compare/${SHA_TAHAN}...${BARU}" 2>/dev/null || true)"
+            ST_TAHAN="$(echo "$CMP_TAHAN" | jq -r '.status // empty' 2>/dev/null || true)"
+            case "$ST_TAHAN" in
+              404) continue ;;
+              ahead|behind|identical|diverged) ;;
+              *)
+                echo ""
+                echo "DITOLAK: tidak bisa menilai baris penahanan berikut karena API compare bermasalah."
+                echo "  $BARIS_TAHAN"
+                echo "  status yang terbaca: '${ST_TAHAN:-(tidak ada)}'"
+                exit 1
+                ;;
+            esac
+            MUNDUR_TAHAN="$(echo "$CMP_TAHAN" | jq -r '.behind_by // empty' 2>/dev/null || true)"
+            if { [ "$ST_TAHAN" = "ahead" ] || [ "$ST_TAHAN" = "identical" ]; } \
+               && [ "$MUNDUR_TAHAN" = "0" ]; then
+              TAHAN="$BARIS_TAHAN"
+              RELASI="SHA itu masih LELUHUR tujuan ($ST_TAHAN, behind_by 0) - kodenya ikut terbawa"
+              break
+            fi
+            echo "catatan  : penahanan ${SHA_TAHAN:0:9} kedaluwarsa (status $ST_TAHAN terhadap tujuan)."
+          done < /tmp/baris_tahan.txt
+
+          if [ -n "$TAHAN" ]; then
+            echo ""
+            echo "DITOLAK: kenaikan ini membawa SHA yang sudah diaudit dan DITOLAK."
+            echo "  $TAHAN"
+            echo "  alasan penolakan: $RELASI"
+            echo "Jalan keluar: audit ULANG lalu hapus baris '# TAHAN' di pins.env lebih dulu."
+            exit 1
+          fi
+
+          echo "komponen : $KOMPONEN ($NAMA)"
+          echo "repo     : $REPO@$REF"
+          echo "lama     : $LAMA"
+          echo "tujuan   : $BARU"
+
+          if [ "$LAMA" = "$BARU" ]; then
+            echo "Sudah di sana. Tidak ada yang diubah."
+            echo "TIDAK_ADA_PERUBAHAN=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          # ---------- triase ----------
+          CMP="$(gh api "repos/$REPO/compare/$LAMA...$BARU" 2>/dev/null || true)"
+          STATUS_CEK="$(echo "$CMP" | jq -r '.status // empty' 2>/dev/null || true)"
+          case "$STATUS_CEK" in
+            ahead|behind|identical|diverged) ;;
+            *)
+              echo "ERROR: tidak bisa membandingkan $LAMA...$BARU di $REPO (status: '${STATUS_CEK:-kosong}')."
+              exit 1
+              ;;
+          esac
+
+          STATUS="$(echo "$CMP" | jq -r .status)"
+          MAJU="$(echo "$CMP" | jq -r .ahead_by)"
+          BERKAS="$(echo "$CMP" | jq -r '.files[]?.filename')"
+          if [ "$STATUS" = "diverged" ]; then
+            CMP_BALIK="$(gh api "repos/$REPO/compare/$BARU...$LAMA" 2>/dev/null || true)"
+            if [ "$(echo "$CMP_BALIK" | jq -r '.status // empty' 2>/dev/null || true)" != "diverged" ]; then
+              sleep 5
+              CMP_BALIK="$(gh api "repos/$REPO/compare/$BARU...$LAMA" 2>/dev/null || true)"
+            fi
+            if [ "$(echo "$CMP_BALIK" | jq -r '.status // empty' 2>/dev/null || true)" != "diverged" ]; then
+              if [ "$PAKSA" != "true" ]; then
+                echo "DITOLAK: compare balik $BARU...$LAMA tak terbaca. Audit dulu atau paksa = true."
+                exit 1
+              fi
+              echo "PAKSA aktif - diteruskan tanpa menilai commit sisi pin yang hilang."
+            else
+              BERKAS_HILANG="$(echo "$CMP_BALIK" | jq -r '.files[]?.filename')"
+              N_HILANG="$(echo "$BERKAS_HILANG" | grep -c . || true)"
+              echo "commit sisi pin yang HILANG: $(echo "$CMP_BALIK" | jq -r .ahead_by), ${N_HILANG:-0} file"
+              BERKAS="$(printf '%s\n%s\n' "$BERKAS" "$BERKAS_HILANG" | grep . | sort -u || true)"
+              if [ "${N_HILANG:-0}" -ge 300 ]; then N_BERKAS_PAKSA_300=1; fi
+            fi
+          fi
+          N_BERKAS="$(echo "$BERKAS" | grep -c . || true)"
+          KENA="$(echo "$BERKAS" | grep -cE "$SENSITIF" || true)"
+          : "${N_BERKAS:=0}" "${KENA:=0}"
+          if [ "${N_BERKAS_PAKSA_300:-0}" = "1" ] && [ "$N_BERKAS" -lt 300 ]; then N_BERKAS=300; fi
+
+          echo "status   : $STATUS, maju $MAJU commit, $N_BERKAS file, $KENA sensitif"
+          if [ "$STATUS" = "behind" ] && [ "$PAKSA" != "true" ]; then
+            echo "DITOLAK: $BARU ada DI BELAKANG pin sekarang ($LAMA). Untuk rollback, centang paksa = true."
+            exit 1
+          fi
+          if [ "$N_BERKAS" -ge 300 ] && [ "$PAKSA" != "true" ]; then
+            echo "DITOLAK: daftar file terpotong di $N_BERKAS berkas. Buka https://github.com/$REPO/compare/$LAMA...$BARU lalu paksa = true bila lolos audit."
+            exit 1
+          fi
+          if [ "$KENA" -gt 0 ]; then
+            echo "File sensitif yang tersentuh:"
+            echo "$BERKAS" | grep -E "$SENSITIF" | head -20 | sed 's/^/  - /'
+            if [ "$KENA" -gt 20 ]; then
+              echo "  - ... dan $((KENA - 20)) lagi"
+            fi
+            if [ "$PAKSA" != "true" ]; then
+              echo "DITOLAK: kenaikan menyentuh bagian sensitif. Audit dulu lalu jalankan ulang dengan paksa = true."
+              exit 1
+            fi
+            echo "PAKSA aktif - diteruskan atas tanggung jawab penekan tombol."
+          fi
+
+          # ---------- tulis ----------
+          sed -i "s|^${NAMA}=${LAMA}$|${NAMA}=${BARU}|" pins.env
+          UBAH="$(git diff --numstat -- pins.env | awk '{print $1 "/" $2}')"
+          test "$UBAH" = "1/1" || { echo "ERROR: pins.env berubah $UBAH baris, harusnya 1/1"; exit 1; }
+          grep -qE "^${NAMA}=${BARU}$" pins.env || { echo "ERROR: baris $NAMA tidak tertulis"; exit 1; }
+
+          {
+            echo "## Pin dinaikkan"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| komponen | $KOMPONEN (\`$NAMA\`) |"
+            echo "| dari | \`${LAMA:0:9}\` |"
+            echo "| ke | \`${BARU:0:9}\` |"
+            echo "| isi | $MAJU commit, $N_BERKAS file, $KENA sensitif |"
+            echo "| diff | https://github.com/$REPO/compare/$LAMA...$BARU |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "NAMA=$NAMA"
+            echo "LAMA=$LAMA"
+            echo "BARU=$BARU"
+          } >> "$GITHUB_ENV"
+
+      - name: Commit pins.env
+        if: env.TIDAK_ADA_PERUBAHAN != '1'
+        run: |
+          set -euo pipefail
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add pins.env
+          git commit \
+            -m "pins: ${NAMA} ${LAMA:0:9} -> ${BARU:0:9}" \
+            -m "Dinaikkan lewat workflow \"Naikkan pin\" oleh @${GITHUB_ACTOR}. Triase lolos atau paksa = true."
+          git push
+
+      - name: Segarkan laporan pin-watch
+        if: env.TIDAK_ADA_PERUBAHAN != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run pin-watch.yml --ref "${GITHUB_REF_NAME}" \
+            || echo "CATATAN: gagal memanggil pin-watch; laporan disegarkan oleh jadwal."
+
+      - name: Panggil build terpadu (mode kernel-saja)
+        if: env.TIDAK_ADA_PERUBAHAN != '1' && inputs.bangun
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run build-all.yml --ref "${GITHUB_REF_NAME}" -f mode=kernel-saja
+          echo "Build terpadu (kernel baru + wariskan APK Manager tersinkron) dipanggil." >> "$GITHUB_STEP_SUMMARY"

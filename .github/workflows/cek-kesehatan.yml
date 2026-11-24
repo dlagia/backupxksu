@@ -1,0 +1,284 @@
+# ============================================================
+# Audit & Cek Kesehatan Mandiri - pemeriksaan menyeluruh 1 klik.
+#
+# Dirancang supaya pemilik repo bisa memverifikasi sendiri kesehatan seluruh
+# sistem (pins.env, semua workflow, kunci tanda tangan dummy.keystore vs
+# apk_sign.c, UAPI v6, KSU_VERSION, regex update Downloader.kt, dry-run patch
+# Najip 0002 + SELinux timing terhadap kernel/, kelengkapan arsip-sumber, dan
+# kelengkapan rilis Latest) dalam ~15 detik tanpa perlu bantuan AI.
+# ============================================================
+name: Audit & Cek Kesehatan Mandiri
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * 1'   # Senin 09:17 WIB
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cek-kesehatan
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Jalankan audit mandiri menyeluruh (6 kategori)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -c "import yaml" 2>/dev/null || pip3 install --quiet pyyaml
+
+          python3 - <<'AUDIT_PY'
+          import glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, yaml
+
+          results = []
+          failed = False
+
+          def rec(cat, ok, detail):
+              global failed
+              status = "LOLOS" if ok else "GAGAL"
+              if not ok:
+                  failed = True
+              results.append((cat, status, detail))
+              print(f"[{status}] {cat}: {detail}")
+
+          # 1. Integritas pins.env (LF, format, tepat 7 pin wajib, # TAHAN valid)
+          raw_pins = open("pins.env", "rb").read()
+          cr_pins = raw_pins.count(b"\r")
+          lines_pins = raw_pins.decode("utf-8").splitlines()
+          bad_lines = [
+              i + 1 for i, l in enumerate(lines_pins)
+              if not re.match(r"^[ \t]*(#.*)?$|^[A-Z0-9_]+=[0-9a-f]{40}$", l)
+          ]
+          req_pins = [
+              "KERNEL_PIN", "SUSFS_PIN", "NAJIP_PIN",
+              "NOMOUNT_PIN", "NOMOUNT_LOADER_PIN", "CLANG_PIN", "AK3_PIN",
+          ]
+          found_pins = {}
+          for l in lines_pins:
+              m = re.match(r"^([A-Z0-9_]+)=([0-9a-f]{40})$", l)
+              if m:
+                  found_pins.setdefault(m.group(1), []).append(m.group(2))
+          dup_or_miss = [k for k in req_pins if len(found_pins.get(k, [])) != 1]
+          extra_pins = [k for k in found_pins if k not in req_pins]
+          tahan_lines = [l for l in lines_pins if l.startswith("# TAHAN ")]
+          ok1 = (cr_pins == 0 and not bad_lines and not dup_or_miss and not extra_pins)
+          rec(
+              "1. Integritas pins.env",
+              ok1,
+              f"LF={'OK' if cr_pins==0 else f'{cr_pins} CR'}, 7/7 pin={'OK' if not dup_or_miss else dup_or_miss}, ekstra={extra_pins}, #TAHAN={len(tahan_lines)}",
+          )
+
+          # 2. Integritas semua .github/workflows/*.yml
+          wfs = sorted(glob.glob(".github/workflows/*.yml"))
+          wf_errs = []
+          n_bash = 0
+          n_py = 0
+          n_uses = 0
+          for wf in wfs:
+              raw = open(wf, "rb").read()
+              if b"\r" in raw:
+                  wf_errs.append(f"{wf}: mengandung CRLF")
+              text = raw.decode("utf-8")
+              try:
+                  doc = yaml.safe_load(text)
+              except Exception as exc:
+                  wf_errs.append(f"{wf}: YAML invalid ({exc})")
+                  continue
+              for jname, job in (doc.get("jobs") or {}).items():
+                  ro = job.get("runs-on")
+                  if ro and ro != "ubuntu-24.04":
+                      wf_errs.append(f"{wf}:{jname} runs-on={ro} (wajib ubuntu-24.04)")
+                  for step in (job.get("steps") or []):
+                      u = step.get("uses")
+                      if u and not u.startswith("./"):
+                          n_uses += 1
+                          if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$", u):
+                              wf_errs.append(f"{wf}:{jname} uses tidak dipin SHA40: {u}")
+                      r = step.get("run")
+                      if isinstance(r, str):
+                          n_bash += 1
+                          sanitized = re.sub(r"\$\{\{[^}]*\}\}", "X", r)
+                          p = subprocess.run(["bash", "-n"], input=sanitized, text=True, capture_output=True)
+                          if p.returncode != 0:
+                              wf_errs.append(f"{wf}:{jname} bash -n gagal: {p.stderr.strip().splitlines()[0]}")
+                          for m in re.finditer(r"<<\s*'([A-Z0-9_]*PY[A-Z0-9_]*)'\n(.*?)\n[ \t]*\1(?:\n|$)", r, re.S):
+                              n_py += 1
+                              tag, body = m.group(1), m.group(2)
+                              try:
+                                  compile(body, f"{wf}:{tag}", "exec")
+                              except SyntaxError as exc:
+                                  wf_errs.append(f"{wf}:{tag} Python syntax error: {exc}")
+          rec(
+              "2. Audit seluruh workflow",
+              len(wf_errs) == 0 and len(wfs) == 8,
+              f"{len(wfs)} workflow, {n_uses} uses SHA40, {n_bash} blok bash -n, {n_py} blok Python" + ("" if not wf_errs else f" | ERROR: {'; '.join(wf_errs[:5])}"),
+          )
+
+          # 3. Sinkronisasi Kernel <-> Manager <-> ksud <-> dummy.keystore
+          sync_errs = []
+          keytool = shutil.which("keytool")
+          if not keytool and os.environ.get("JAVA_HOME"):
+              cand = os.path.join(os.environ["JAVA_HOME"], "bin", "keytool")
+              if os.path.exists(cand):
+                  keytool = cand
+          if keytool:
+              kt = subprocess.run(
+                  [keytool, "-exportcert", "-keystore", "manager/dummy.keystore", "-alias", "alias", "-storepass", "password"],
+                  capture_output=True,
+              )
+              if kt.returncode != 0:
+                  sync_errs.append("keytool gagal membaca manager/dummy.keystore")
+              else:
+                  der = kt.stdout
+                  der_sha = hashlib.sha256(der).hexdigest()
+                  if len(der) != 0x363 or der_sha != "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549":
+                      sync_errs.append(f"dummy.keystore DER mismatch: size={hex(len(der))} sha={der_sha}")
+          else:
+              sync_errs.append("keytool tidak ditemukan di runner")
+
+          apk_sign = open("kernel/manager/apk_sign.c", encoding="utf-8").read()
+          if 'check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549")' not in apk_sign:
+              sync_errs.append("apk_sign.c tidak cocok 0x363/4359c171...")
+
+          kmk = open("kernel/Makefile", encoding="utf-8").read()
+          kpkg = re.search(r"^KSU_PACKAGE_NAME := (.+)$", kmk, re.M).group(1).strip()
+          kver = int(re.search(r"DKSU_VERSION=(\d+)", kmk).group(1))
+          natives = open("manager/app/src/main/java/me/weishu/kernelsu/Natives.kt", encoding="utf-8").read()
+          min_kver = int(re.search(r"MINIMAL_SUPPORTED_KERNEL\s*=\s*(\d+)", natives).group(1))
+          kuapi = int(re.search(r"KERNEL_SU_UAPI_VERSION\s+(\d+)", open("kernel/include/uapi/supercall.h").read()).group(1))
+          muapi = int(re.search(r"KERNEL_SU_UAPI_VERSION\s*=\s*(\d+)", open("uapi/supercall.h").read()).group(1))
+          dl = open("manager/app/src/main/java/me/weishu/kernelsu/ui/util/Downloader.kt", encoding="utf-8").read()
+          if "https://api.github.com/repos/dlagia/backupxksu/releases/latest" not in dl:
+              sync_errs.append("Downloader.kt tidak menunjuk dlagia/backupxksu")
+          if kpkg != "me.weishu.kernelsu":
+              sync_errs.append(f"KSU_PACKAGE_NAME={kpkg}")
+          if kver < min_kver:
+              sync_errs.append(f"KSU_VERSION({kver}) < MINIMAL_SUPPORTED_KERNEL({min_kver})")
+          if kuapi != muapi:
+              sync_errs.append(f"UAPI mismatch kernel={kuapi} != manager={muapi}")
+          gd = subprocess.run(["git", "describe", "--tags", "--match", "v*", "--always"], text=True, capture_output=True, check=True).stdout.strip()
+          if not gd.startswith("v"):
+              sync_errs.append(f"git describe --match v* menghasilkan '{gd}' (harus diawali v)")
+          for fchk, pat in (
+              ("manager/build.gradle.kts", '"--match", "v*"'),
+              ("userspace/ksud/build.rs", '"--match", "v*"'),
+              ("kernel/setup.sh", '--match "v*"'),
+          ):
+              if pat not in open(fchk, encoding="utf-8").read():
+                  sync_errs.append(f"{fchk} belum memakai --match v*")
+          rec(
+              "3. Sinkronisasi Kernel/Manager/Keystore",
+              len(sync_errs) == 0,
+              f"pkg={kpkg}, KSU_VER={kver}>={min_kver}, UAPI=v{kuapi}, cert=0x363/4359c171..., describe={gd}" + ("" if not sync_errs else f" | ERROR: {'; '.join(sync_errs)}"),
+          )
+
+          # 4. Dry-run patch Najip 0002 + anchor SELinux timing terhadap kernel/ lokal
+          dry_errs = []
+          najip_sha = found_pins["NAJIP_PIN"][0]
+          with tempfile.TemporaryDirectory() as td:
+              dst = os.path.join(td, "KernelSU")
+              shutil.copytree("kernel", os.path.join(dst, "kernel"))
+              p0002 = os.path.join(td, "0002.patch")
+              url = f"https://raw.githubusercontent.com/Najip/KernelSU_SUSFS_Samsung_SM-A325X/{najip_sha}/patches/kernelsu/0002-susfs-lifecycle-calls.patch"
+              dl_p = subprocess.run(["curl", "-fLSs", "--retry", "3", url, "-o", p0002], capture_output=True)
+              if dl_p.returncode != 0:
+                  tgz = os.path.join(td, f"najip-{najip_sha[:12]}.tar.gz")
+                  fb = subprocess.run(["gh", "release", "download", "arsip-sumber", "--repo", os.environ["GH_REPO"], "--pattern", f"najip-{najip_sha[:12]}.tar.gz", "--dir", td, "--clobber"], capture_output=True)
+                  if fb.returncode == 0:
+                      with open(p0002, "wb") as out:
+                          subprocess.run(["tar", "-xzf", tgz, "-O", "--wildcards", "*/patches/kernelsu/0002-susfs-lifecycle-calls.patch"], stdout=out, check=True)
+              if not os.path.exists(p0002) or os.path.getsize(p0002) == 0:
+                  dry_errs.append("gagal mengunduh Najip 0002 (upstream & arsip-sumber)")
+              else:
+                  h = hashlib.sha256(open(p0002, "rb").read()).hexdigest()
+                  if h != "c4f70fb4ef510bbf06e9fc215e64aababe751573f0b8c851d93881cd322990bf":
+                      dry_errs.append(f"sha256 Najip 0002 berubah: {h}")
+                  else:
+                      pr = subprocess.run(["patch", "-d", dst, "-p1", "--no-backup-if-mismatch", "-F2"], stdin=open(p0002, "rb"), capture_output=True, text=True)
+                      if pr.returncode != 0:
+                          dry_errs.append(f"patch 0002 gagal: {pr.stderr.strip()}")
+                      for rel, anc in (
+                          ("kernel/selinux/sepolicy.c", "\ttype->primary = 1;\n\ttype->value = value;\n\ttype->attribute = attr;\n"),
+                          ("kernel/feature/selinux_hide.h", "static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, const bool types_only)\n"),
+                          ("kernel/feature/selinux_hide.c", "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n\t\tmsleep(1000);\n"),
+                          ("kernel/feature/selinux_hide_arm64.c", "static void *security_context_to_sid_core_fn __read_mostly = nullptr;\n"),
+                      ):
+                          txt = open(os.path.join(dst, rel), encoding="utf-8").read()
+                          if txt.count(anc) != 1:
+                              dry_errs.append(f"anchor SELinux timing hilang di {rel}")
+          rec(
+              "4. Dry-run Najip 0002 + anchor SELinux timing",
+              len(dry_errs) == 0,
+              "patch 0002 (sha256 cocok) + 4 anchor SELinux timing bersih" if not dry_errs else "; ".join(dry_errs),
+          )
+
+          # 5. Kelengkapan cadangan arsip-sumber
+          ar = subprocess.run(["gh", "release", "view", "arsip-sumber", "--repo", os.environ["GH_REPO"], "--json", "assets"], text=True, capture_output=True)
+          if ar.returncode != 0:
+              rec("5. Cadangan arsip-sumber", True, "belum dibuat (akan terisi otomatis sesudah build terpadu pertama selesai)")
+          else:
+              names = {a["name"] for a in json.loads(ar.stdout).get("assets", [])}
+              cek_arsip = [
+                  ("kernel", found_pins["KERNEL_PIN"][0]),
+                  ("susfs", found_pins["SUSFS_PIN"][0]),
+                  ("najip", found_pins["NAJIP_PIN"][0]),
+                  ("nomount", found_pins["NOMOUNT_PIN"][0]),
+                  ("nomount-loader", found_pins["NOMOUNT_LOADER_PIN"][0]),
+                  ("ak3", found_pins["AK3_PIN"][0]),
+              ]
+              missing = [f"{nm}-{sha[:12]}.tar.gz" for nm, sha in cek_arsip if f"{nm}-{sha[:12]}.tar.gz" not in names]
+              rec(
+                  "5. Cadangan arsip-sumber",
+                  len(missing) == 0,
+                  f"{len(cek_arsip) - len(missing)}/{len(cek_arsip)} arsip pin eksternal tersedia" + ("" if not missing else f" | belum terarsip: {missing}"),
+              )
+
+          # 6. Kelengkapan Rilis Latest & rantai titik-*
+          lr = subprocess.run(["gh", "api", f"repos/{os.environ['GH_REPO']}/releases/latest"], text=True, capture_output=True)
+          tr = subprocess.run(["gh", "api", f"repos/{os.environ['GH_REPO']}/git/matching-refs/tags/titik-"], text=True, capture_output=True)
+          titik_list = sorted([x["ref"].replace("refs/tags/", "") for x in json.loads(tr.stdout)] if tr.returncode == 0 and tr.stdout.strip().startswith("[") else [], reverse=True)
+          if lr.returncode != 0:
+              rec("6. Rilis Latest & titik-*", False, "gagal membaca releases/latest")
+          else:
+              lj = json.loads(lr.stdout)
+              ltag = lj.get("tag_name", "?")
+              lassets = [a["name"] for a in lj.get("assets", [])]
+              has_zip = any(n.startswith("rosemary-") and n.endswith(".zip") for n in lassets)
+              has_apk = any(n.startswith("KernelSU_v") and n.endswith(".apk") for n in lassets)
+              has_sha = "SHA256SUMS.txt" in lassets
+              ok6 = (has_zip and has_apk and has_sha)
+              rec(
+                  "6. Rilis Latest & titik-*",
+                  ok6,
+                  f"Latest=`{ltag}` (zip={has_zip}, apk={has_apk}, SHA256SUMS={has_sha}), titik terbukti boot={len(titik_list)} ({', '.join(titik_list[:3]) or 'belum ditandai'})",
+              )
+
+          # Tulis dashboard ke GITHUB_STEP_SUMMARY
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("## Dashboard Kesehatan Mandiri `dlagia/backupxksu`\n\n")
+                  sf.write("| Pemeriksaan | Status | Rincian |\n|---|---|---|\n")
+                  for cat, st, det in results:
+                      sf.write(f"| {cat} | **{st}** | {det} |\n")
+                  sf.write("\n")
+                  if failed:
+                      sf.write("> **PERHATIAN**: Ada pemeriksaan yang **GAGAL**. Perbaiki sebelum menaikkan pin atau mem-flash rilis baru.\n")
+                  else:
+                      sf.write("> **SEMUA SEHAT**: Repo terpadu, kunci signing, UAPI v6, patch SUSFS/SELinux, workflow, dan arsip dalam kondisi koheren.\n")
+
+          if failed:
+              sys.exit(1)
+          AUDIT_PY

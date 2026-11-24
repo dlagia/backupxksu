@@ -1,0 +1,412 @@
+# ============================================================
+# Pantau pin upstream - robot triase harian untuk repo terpadu dlagia/backupxksu.
+#
+# Tidak pernah meng-compile, tidak pernah mengubah pin, dan tidak pernah push.
+# Membandingkan 7 pin eksternal di pins.env dengan upstream + memantau semua
+# GitHub Actions (termasuk subpath seperti gradle/actions/setup-gradle) di
+# seluruh .github/workflows/*.yml, lalu menjaga tepat SATU issue terbuka
+# berjudul "Pantau pin upstream" bila ada drift/audit/penahanan.
+# ============================================================
+name: Pantau pin upstream
+
+on:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+  push:
+    branches: [ final ]
+    paths:
+      - 'pins.env'
+      - '.github/workflows/*.yml'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: pin-watch
+  cancel-in-progress: true
+
+jobs:
+  pantau:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Bandingkan pin dengan upstream dan tulis laporan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WF: pins.env
+        run: |
+          set -u
+          test -f "$WF" || { echo "ERROR: $WF tidak ada"; exit 1; }
+
+          ambil() { tr -d '\r' < "$WF" | grep -oE "$1\$" | head -1 | grep -oE '[0-9a-f]{40}'; }
+
+          # Pemisah field ';' bukan '|' karena kolom 4 (regex sensitif) memakai '|'.
+          # pola-di-file ; repo ; branch ; regex jalur sensitif ; nama
+          KOMPONEN='
+          ^KERNEL_PIN=[0-9a-f]{40};dlagia/android_kernel_xiaomi_rosemary;rosemary-13;.;source kernel
+          ^SUSFS_PIN=[0-9a-f]{40};JackA1ltman/NonGKI_Kernel_Build_2nd;mainline;^Patches/Patch/susfs_patch_to_4\.14\.patch$;SUSFS
+          ^NAJIP_PIN=[0-9a-f]{40};Najip/KernelSU_SUSFS_Samsung_SM-A325X;main;^patches/kernelsu/0002-susfs-lifecycle-calls\.patch$;Najip lifecycle
+          ^NOMOUNT_PIN=[0-9a-f]{40};maxsteeel/nomount;dev;^(kernel/src/|userspace/src/);NoMount driver
+          ^NOMOUNT_LOADER_PIN=[0-9a-f]{40};maxsteeel/nomount;master;^kernel/setup\.sh;NoMount loader
+          ^CLANG_PIN=[0-9a-f]{40};kdrag0n/proton-clang;master;.;proton-clang
+          ^AK3_PIN=[0-9a-f]{40};vlxlxlv/AnyKernel3;mt6781;^(tools/|META-INF/|ramdisk/);AnyKernel3
+          '
+
+          TABEL=/tmp/tabel.md
+          RINCI=/tmp/rinci.md
+          : > "$TABEL"
+          : > "$RINCI"
+          PERLU_AUDIT=0
+          ADA_DRIFT=0
+
+          printf '| Komponen | Dipin | HEAD | Status | Vonis |\n' >> "$TABEL"
+          printf '|---|---|---|---|---|\n' >> "$TABEL"
+
+          rm -f /tmp/perlu_audit /tmp/ada_drift
+
+          echo "$KOMPONEN" | grep -v '^[[:space:]]*$' | while IFS=';' read -r pola repo ref sensitif nama; do
+            n_baris=$(tr -d '\r' < "$WF" | grep -cE "$pola\$" || true)
+            pin=$(ambil "$pola" || true)
+            pola_nama=$(printf '%s' "$pola" | sed 's/^[[:space:]]*\^\{0,1\}//; s/=.*$//')
+
+            if [ -z "$pin" ] || [ "${n_baris:-0}" != "1" ]; then
+              printf '| %s | - | - | **POLA TAK KETEMU** | %s baris cocok di `%s` (wajib persis 1) - perbarui pin-watch.yml atau pins.env |\n' \
+                "$nama" "${n_baris:-0}" "$WF" >> "$TABEL"
+              echo 1 > /tmp/perlu_audit
+              continue
+            fi
+
+            head=$(gh api "repos/$repo/commits/$ref" --jq .sha 2>/dev/null || true)
+            if ! printf '%s' "$head" | grep -qE '^[0-9a-f]{40}$'; then
+              sleep 5
+              head=$(gh api "repos/$repo/commits/$ref" --jq .sha 2>/dev/null || true)
+            fi
+            if ! printf '%s' "$head" | grep -qE '^[0-9a-f]{40}$'; then
+              printf '| %s | `%s` | - | **GAGAL AMBIL** | repo hilang/privat, atau API tersendat |\n' \
+                "$nama" "${pin:0:9}" >> "$TABEL"
+              echo 1 > /tmp/perlu_audit
+              continue
+            fi
+
+            if [ "$pin" = "$head" ]; then
+              bawa=""
+              while read -r baris_tahan; do
+                [ -n "$baris_tahan" ] || continue
+                sha_tahan=$(printf '%s' "$baris_tahan" | grep -oE '[0-9a-f]{40}' | head -1)
+                if [ "$sha_tahan" = "$pin" ]; then
+                  bawa="pin PERSIS SHA yang ditahan"
+                  break
+                fi
+                cmp_tahan=$(gh api "repos/$repo/compare/${sha_tahan}...${pin}" 2>/dev/null || true)
+                st_tahan=$(printf '%s' "$cmp_tahan" | jq -r '.status // empty' 2>/dev/null || true)
+                case "$st_tahan" in
+                  404|behind|diverged) continue ;;
+                  ahead|identical) ;;
+                  *)
+                    bawa="penahanan \`${sha_tahan:0:9}\` TAK BISA DINILAI (compare menjawab '${st_tahan:-kosong}')"
+                    break
+                    ;;
+                esac
+                mundur_tahan=$(printf '%s' "$cmp_tahan" | jq -r '.behind_by // empty' 2>/dev/null || true)
+                if [ "$mundur_tahan" = "0" ]; then
+                  bawa="\`${sha_tahan:0:9}\` LELUHUR pin ($st_tahan, behind_by 0) - kodenya ikut dikompilasi"
+                  break
+                fi
+              done < <(grep -E "^# TAHAN [A-Za-z0-9_-]+ [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
+              if [ -n "$bawa" ]; then
+                printf '| %s | `%s` | `%s` | di HEAD | **PERLU AUDIT** - pin membawa SHA yang ditahan: %s. Audit ulang lalu hapus baris `# TAHAN`-nya, atau turunkan pin |\n' \
+                  "$nama" "${pin:0:9}" "${head:0:9}" "$bawa" >> "$TABEL"
+                echo 1 > /tmp/perlu_audit
+                continue
+              fi
+              printf '| %s | `%s` | `%s` | di HEAD | - |\n' "$nama" "${pin:0:9}" "${head:0:9}" >> "$TABEL"
+              continue
+            fi
+
+            echo 1 > /tmp/ada_drift
+
+            cmp_json=$(gh api "repos/$repo/compare/$pin...$ref" 2>/dev/null || true)
+            status=$(echo "$cmp_json" | jq -r '.status // empty' 2>/dev/null || true)
+            case "$status" in
+              ahead|behind|identical|diverged) ;;
+              *) status="" ;;
+            esac
+            if [ -z "$status" ]; then
+              printf '| %s | `%s` | `%s` | **TAK BISA DIBANDINGKAN** | pin dihapus total, atau API tersendat |\n' \
+                "$nama" "${pin:0:9}" "${head:0:9}" >> "$TABEL"
+              echo 1 > /tmp/perlu_audit
+              continue
+            fi
+            maju=$(echo "$cmp_json" | jq -r '.ahead_by')
+            mundur=$(echo "$cmp_json" | jq -r '.behind_by')
+            berkas=$(echo "$cmp_json" | jq -r '.files[]?.filename')
+            n_berkas=$(echo "$berkas" | grep -c . || true)
+            kena=$(echo "$berkas" | grep -cE "$sensitif" || true)
+            : "${n_berkas:=0}" "${kena:=0}"
+
+            aman=1
+            hilang_baris=""
+            if [ "$status" = "diverged" ]; then
+              ket="**ORPHAN** (diverged, maju $maju mundur $mundur)"
+              echo 1 > /tmp/perlu_audit
+              aman=0
+              cmp_balik=$(gh api "repos/$repo/compare/$head...$pin" 2>/dev/null || true)
+              if [ "$(echo "$cmp_balik" | jq -r '.status // empty' 2>/dev/null || true)" != "diverged" ]; then
+                sleep 5
+                cmp_balik=$(gh api "repos/$repo/compare/$head...$pin" 2>/dev/null || true)
+              fi
+              if [ "$(echo "$cmp_balik" | jq -r '.status // empty' 2>/dev/null || true)" = "diverged" ]; then
+                b_hilang=$(echo "$cmp_balik" | jq -r '.files[]?.filename')
+                n_hilang=$(echo "$b_hilang" | grep -c . || true)
+                k_hilang=$(echo "$b_hilang" | grep -cE "$sensitif" || true)
+                hilang_baris="- commit sisi pin yang HILANG kalau dinaikkan: $mundur, file: ${n_hilang:-0}, yang sensitif: **${k_hilang:-0}**"
+                if [ "${k_hilang:-0}" -gt 0 ]; then
+                  hilang_baris="$hilang_baris ($(echo "$b_hilang" | grep -E "$sensitif" | head -5 | sed 's/^/`/; s/$/`/' | paste -sd, - || true)"
+                  if [ "$k_hilang" -gt 5 ]; then
+                    hilang_baris="$hilang_baris, ... dan $((k_hilang - 5)) lagi"
+                  fi
+                  hilang_baris="$hilang_baris)"
+                fi
+              else
+                hilang_baris="- commit sisi pin yang HILANG kalau dinaikkan: $mundur, berkasnya **tak terbaca** (compare balik gagal)"
+              fi
+            elif [ "$status" = "behind" ]; then
+              ket="**MUNDUR** (ujung branch di belakang pin, mundur $mundur)"
+              echo 1 > /tmp/perlu_audit
+              aman=0
+            else
+              ket="tertinggal $maju commit"
+            fi
+
+            if [ "$status" = "behind" ]; then
+              vonis="**PERLU AUDIT** - upstream mundur; \"menaikkan\" pin ini justru MENURUNKANNYA"
+              echo 1 > /tmp/perlu_audit
+              aman=0
+            elif [ "$n_berkas" -ge 300 ]; then
+              vonis="**PERLU AUDIT** - daftar file terpotong di $n_berkas (batas API), $kena sensitif di antara yang terlihat"
+              echo 1 > /tmp/perlu_audit
+              aman=0
+            elif [ "$kena" -gt 0 ]; then
+              vonis="**PERLU AUDIT** - $kena file sensitif"
+              echo 1 > /tmp/perlu_audit
+              aman=0
+            else
+              vonis="AMAN dinaikkan - $n_berkas file, nol menyentuh bagian yang diaudit"
+            fi
+
+            tahan_info=""
+            ditahan=0
+            while read -r baris_tahan; do
+              [ -n "$baris_tahan" ] || continue
+              sha_tahan=$(printf '%s' "$baris_tahan" | grep -oE '[0-9a-f]{40}' | head -1)
+              relasi=""
+              if [ "$sha_tahan" = "$head" ]; then
+                relasi="HEAD PERSIS SHA yang ditahan"
+              else
+                cmp_tahan=$(gh api "repos/$repo/compare/${sha_tahan}...${head}" 2>/dev/null || true)
+                st_tahan=$(printf '%s' "$cmp_tahan" | jq -r '.status // empty' 2>/dev/null || true)
+                case "$st_tahan" in
+                  404) continue ;;
+                  ahead|behind|identical|diverged) ;;
+                  *)
+                    vonis="**PERLU AUDIT** - penahanan \`${sha_tahan:0:9}\` TAK BISA DINILAI (compare menjawab '${st_tahan:-kosong}')"
+                    echo 1 > /tmp/perlu_audit
+                    aman=0
+                    tahan_info="$baris_tahan"
+                    break
+                    ;;
+                esac
+                mundur_tahan=$(printf '%s' "$cmp_tahan" | jq -r '.behind_by // empty' 2>/dev/null || true)
+                if { [ "$st_tahan" = "ahead" ] || [ "$st_tahan" = "identical" ]; } && [ "$mundur_tahan" = "0" ]; then
+                  relasi="SHA itu masih LELUHUR HEAD ($st_tahan, behind_by 0) - kodenya ikut terbawa"
+                fi
+              fi
+              [ -n "$relasi" ] || continue
+              vonis="**DITAHAN** - audit sudah MENOLAK \`${sha_tahan:0:9}\`; $relasi"
+              echo 1 > /tmp/perlu_audit
+              aman=0
+              tahan_info="$baris_tahan"
+              ditahan=1
+              break
+            done < <(grep -E "^# TAHAN [A-Za-z0-9_-]+ [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
+
+            printf '| %s | `%s` | `%s` | %s | %s |\n' \
+              "$nama" "${pin:0:9}" "${head:0:9}" "$ket" "$vonis" >> "$TABEL"
+
+            {
+              printf '\n### %s (`%s`)\n\n' "$nama" "$repo"
+              printf -- '- naik: `%s` -> `%s` (%s commit)\n' "${pin:0:9}" "${head:0:9}" "$maju"
+              printf -- '- file tersentuh: %s, yang sensitif (`%s`): **%s**\n' "$n_berkas" "$sensitif" "$kena"
+              if [ -n "$hilang_baris" ]; then printf -- '%s\n' "$hilang_baris"; fi
+              if [ "$n_berkas" -ge 300 ]; then
+                printf -- '- **daftar file terpotong di 300 oleh API compare** - jumlah sensitif di atas TIDAK bisa dipakai; buka diff-nya sendiri.\n'
+              fi
+              if [ "$kena" -gt 0 ]; then
+                printf -- '- file sensitifnya:\n'
+                echo "$berkas" | grep -E "$sensitif" | head -20 | sed 's/^/  - `/; s/$/`/'
+                if [ "$kena" -gt 20 ]; then
+                  printf -- '  - ... dan %s lagi (daftar dipotong di 20; lengkapnya di diff)\n' "$((kena - 20))"
+                fi
+              fi
+              printf -- '- diff: https://github.com/%s/compare/%s...%s\n' "$repo" "$pin" "$head"
+              if [ -n "$tahan_info" ]; then
+                printf -- '- **baris penahanan yang mengunci kenaikan ini** (ada di `%s`):\n' "$WF"
+                printf -- '  ```\n  %s\n  ```\n' "$tahan_info"
+                printf -- '  Tombol "Naikkan pin" MENOLAK kenaikan ini tanpa peduli `paksa`. Jalan\n'
+                printf -- '  keluarnya cuma audit ULANG lalu menghapus baris itu dari `%s`.\n' "$WF"
+              fi
+              if [ "$aman" = 1 ]; then
+                printf -- '- cara menaikkan (disarankan): Actions -> **Naikkan pin** -> komponen `%s` -> Run.\n' "$nama"
+                printf -- '  Tombol itu men-triase dulu dan menolak sendiri kalau menyentuh file sensitif.\n'
+                printf -- '- cara manual: di `%s`, ganti baris itu jadi persis - SHA WAJIB 40 hex penuh:\n' "$WF"
+                printf -- '  ```\n  %s=%s\n  ```\n' "${pola_nama}" "$head"
+              elif [ "$ditahan" = 1 ]; then
+                printf -- '- **JANGAN naikkan.** Vonis di atas **DITAHAN**: auditnya sudah dikerjakan dan\n'
+                printf -- '  hasilnya MENOLAK, dan baris `# TAHAN` yang mencatatnya sudah ada di `%s`.\n' "$WF"
+                printf -- '  Laporan ini tidak memberi baris salin-tempel maupun jalur `paksa`.\n'
+                printf -- '- satu-satunya jalan maju: audit ULANG SHA yang ditahan terhadap upstream\n'
+                printf -- '  terbaru. Kalau kali ini lolos, HAPUS baris `# TAHAN` dari `%s` lebih dulu.\n' "$WF"
+              else
+                printf -- '- **JANGAN naikkan dulu.** Vonis di atas bukan AMAN.\n'
+                printf -- '- baca diff di atas, uji di luar CI, lalu catat sebagai baris `# TAHAN` di `%s` kalau ditolak.\n' "$WF"
+                printf -- '- kalau audit sudah lolos: Actions -> **Naikkan pin** -> komponen `%s` -> centang `paksa` -> Run. SHA tujuan: `%s`.\n' "$nama" "$head"
+              fi
+            } >> "$RINCI"
+          done
+
+          # Pantau seluruh aksi GitHub (uses:) di .github/workflows/*.yml.
+          # Subpath action (mis. gradle/actions/setup-gradle) dipotong ke owner/repo
+          # untuk panggilan API releases/commits, sambil mempertahankan nama penuh di tabel.
+          rm -f /tmp/aksi_drift
+          AKSI=$(cat .github/workflows/*.yml | tr -d '\r' |
+                   grep -oE 'uses: *[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[^ ]+( *# *v[^ ]+)?' |
+                   sed -E 's/^uses: *//; s/ *# */#/' | sort -u || true)
+          {
+            printf '\n| Aksi GitHub | Dipin | Rilis terbaru | Status |\n'
+            printf '|---|---|---|---|\n'
+          } >> "$TABEL"
+          if [ -z "$AKSI" ]; then
+            printf '| - | - | - | **POLA TAK KETEMU** - tidak ada `uses:` terbaca di .github/workflows/ |\n' >> "$TABEL"
+            echo 1 > /tmp/perlu_audit
+          fi
+          while IFS= read -r a; do
+            [ -n "$a" ] || continue
+            arepo=${a%%@*}; rest=${a#*@}; apin=${rest%%#*}; aver=""
+            case "$rest" in *'#'*) aver=${rest#*#} ;; esac
+            arepo_api=$(printf '%s' "$arepo" | cut -d/ -f1,2)
+            if ! printf '%s' "$apin" | grep -qE '^[0-9a-f]{40}$'; then
+              printf '| %s | `@%s` | - | **TIDAK DIPIN SHA** |\n' "$arepo" "$apin" >> "$TABEL"
+              {
+                printf '\n### Aksi %s\n\n' "$arepo"
+                printf -- '- dirujuk lewat `@%s`, ref yang bisa digeser pemilik aksinya tanpa jejak di repo ini.\n' "$apin"
+                printf -- '- ganti jadi `uses: %s@<40 hex> # vX.Y.Z` di `.github/workflows/*.yml`, lalu commit dan push.\n' "$arepo"
+              } >> "$RINCI"
+              echo 1 > /tmp/aksi_drift
+              continue
+            fi
+            tag=""; tsha=""
+            for coba in 1 2; do
+              tag=$(gh api "repos/$arepo_api/releases/latest" --jq .tag_name 2>/dev/null || true)
+              if printf '%s' "$tag" | grep -qE '^v[0-9][0-9A-Za-z.-]*$'; then
+                tsha=$(gh api "repos/$arepo_api/commits/$tag" --jq .sha 2>/dev/null || true)
+              fi
+              if printf '%s' "$tsha" | grep -qE '^[0-9a-f]{40}$'; then break; fi
+              if [ "$coba" = 1 ]; then sleep 5; fi
+            done
+            if ! printf '%s' "$tsha" | grep -qE '^[0-9a-f]{40}$'; then
+              printf '| %s | `%s` %s | - | **GAGAL AMBIL** rilis terbaru |\n' "$arepo" "${apin:0:9}" "$aver" >> "$TABEL"
+              echo 1 > /tmp/perlu_audit
+            elif [ "$apin" != "$tsha" ]; then
+              printf '| %s | `%s` %s | `%s` %s | tertinggal |\n' "$arepo" "${apin:0:9}" "$aver" "${tsha:0:9}" "$tag" >> "$TABEL"
+              echo 1 > /tmp/aksi_drift
+              {
+                printf '\n### Aksi %s\n\n' "$arepo"
+                printf -- '- dipin `%s` (%s), rilis terbaru %s = `%s`\n' "$apin" "${aver:-tanpa komentar versi}" "$tag" "$tsha"
+                printf -- '- catatan rilis: https://github.com/%s/releases/tag/%s\n' "$arepo_api" "$tag"
+                printf -- '- cara menaikkan: ganti setiap `uses: %s@%s` di `.github/workflows/*.yml` jadi:\n' "$arepo" "$apin"
+                printf -- '  ```\n  uses: %s@%s # %s\n  ```\n' "$arepo" "$tsha" "$tag"
+                printf -- '  lalu commit dan push.\n'
+              } >> "$RINCI"
+            elif [ "$aver" != "$tag" ]; then
+              printf '| %s | `%s` %s | `%s` %s | SHA benar, **komentar versi basi** |\n' "$arepo" "${apin:0:9}" "${aver:-kosong}" "${tsha:0:9}" "$tag" >> "$TABEL"
+              echo 1 > /tmp/aksi_drift
+            else
+              printf '| %s | `%s` %s | `%s` %s | di rilis terbaru |\n' "$arepo" "${apin:0:9}" "$aver" "${tsha:0:9}" "$tag" >> "$TABEL"
+            fi
+          done <<< "$AKSI"
+          AKSI_DRIFT=0
+          if [ -f /tmp/aksi_drift ]; then AKSI_DRIFT=1; fi
+
+          if [ -f /tmp/perlu_audit ]; then PERLU_AUDIT=1; fi
+          if [ -f /tmp/ada_drift ]; then ADA_DRIFT=1; fi
+
+          JUDUL="Pantau pin upstream"
+          BODY=/tmp/body.md
+          {
+            printf 'Laporan otomatis %s UTC (run `%s`).\n\n' "$(date -u '+%Y-%m-%d %H:%M')" "$GITHUB_RUN_ID"
+            cat "$TABEL"
+            if [ "$ADA_DRIFT" = "1" ] || [ "$AKSI_DRIFT" = "1" ]; then
+              printf '\n## Rincian yang bergerak\n'
+              cat "$RINCI"
+              printf '\n---\n\n'
+              if [ "$AKSI_DRIFT" = "1" ]; then
+                printf 'Ada aksi GitHub yang tertinggal dari rilis terbarunya atau tidak dipin SHA. '
+                printf 'Itu disunting tangan di `.github/workflows/*.yml` (lihat rinciannya), bukan lewat '
+                printf 'tombol "Naikkan pin".\n\n'
+              fi
+              if [ "$ADA_DRIFT" = "0" ]; then
+                if [ "$PERLU_AUDIT" = "1" ]; then
+                  printf 'Ada juga baris bertanda PERLU AUDIT, POLA TAK KETEMU atau GAGAL AMBIL. '
+                  printf 'Lihat kolom Status dan Vonis: laporan ini belum tentu lengkap.\n'
+                fi
+              elif [ "$PERLU_AUDIT" = "1" ]; then
+                printf 'Ada yang menyentuh bagian yang dulu diaudit (atau ditahan/orphan). '
+                printf 'Jangan naikkan itu sendiri - patch/fixer bisa ikut patah.\n'
+              else
+                printf 'Semua drift kelas **AMAN**: tidak ada file sensitif yang tersentuh. '
+                printf 'Naikkan lewat Actions -> **Naikkan pin** (triase jalan lagi di sana '
+                printf 'sebagai jaring kedua), lalu flash kalau build hijau.\n'
+              fi
+            elif [ "$PERLU_AUDIT" = "1" ]; then
+              printf '\nTidak ada pin yang bergerak, TAPI ada baris yang gagal dinilai '
+              printf '(POLA TAK KETEMU / GAGAL AMBIL / TAK BISA DIBANDINGKAN) atau pin '
+              printf 'yang membawa SHA yang ditahan. Lihat kolom Status dan Vonis.\n'
+            else
+              printf '\nSemua pin di HEAD dan semua aksi di rilis terbarunya. Tidak ada yang perlu dikerjakan.\n'
+            fi
+          } > "$BODY"
+
+          issue_json=$(gh issue list --state open --limit 100 --json number,title 2>/dev/null || true)
+          if ! printf '%s' "$issue_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            echo "ERROR: daftar issue tidak terbaca (jawaban: ${issue_json:0:120})."
+            cat "$BODY"
+            exit 1
+          fi
+          cocok=$(printf '%s' "$issue_json" | jq -r --arg j "$JUDUL" '[.[]|select(.title==$j)]|length')
+          nomor=$(printf '%s' "$issue_json" | jq -r --arg j "$JUDUL" \
+            '[.[]|select(.title==$j)]|sort_by(.number)|.[0].number // empty')
+          if [ "$cocok" -gt 1 ]; then
+            echo "PERINGATAN: ada $cocok issue terbuka berjudul \"$JUDUL\" - yang disunting nomor terkecil (#$nomor)."
+          fi
+
+          if [ "$ADA_DRIFT" = "0" ] && [ "$PERLU_AUDIT" = "0" ] && [ "$AKSI_DRIFT" = "0" ]; then
+            if [ -n "$nomor" ]; then
+              gh issue comment "$nomor" --body-file "$BODY"
+              gh issue close "$nomor" --comment "Semua pin kembali di HEAD, ditutup otomatis."
+            fi
+            echo "Semua pin di HEAD - tidak ada issue yang dibuka."
+          elif [ -n "$nomor" ]; then
+            gh issue edit "$nomor" --body-file "$BODY"
+            echo "Issue #$nomor diperbarui."
+          else
+            gh issue create --title "$JUDUL" --body-file "$BODY"
+            echo "Issue baru dibuat."
+          fi
+
+          cat "$BODY" >> "$GITHUB_STEP_SUMMARY"
+          cat "$BODY"

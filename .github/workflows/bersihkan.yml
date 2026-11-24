@@ -1,0 +1,115 @@
+# ============================================================
+# Bersihkan - rilis uji lama + cache ccache basi pada repo terpadu.
+#
+# Jalan otomatis tiap Minggu, atau manual (centang "coba" untuk dry-run).
+#
+# Rilis build-* DIHAPUS (beserta tag-nya) hanya jika KETIGA syarat terpenuhi:
+#   1. tidak memiliki tag titik-* (belum ditandai terbukti boot);
+#   2. bukan rilis Latest dan bukan salah satu dari SIMPAN (3) rilis build-* terbaru;
+#   3. umurnya lebih dari UMUR (14) hari.
+# Rilis selain build-* (seperti v3.3.1 dan arsip-sumber) TIDAK pernah disentuh.
+#
+# Cache: mempertahankan tepat 1 entri ccache-rosemary-* terbaru milik cabang
+# utama refs/heads/final; cache proton-clang-* tidak pernah dihapus.
+# ============================================================
+name: Bersihkan
+
+on:
+  schedule:
+    - cron: '41 2 * * 0'   # Minggu 09:41 WIB
+  workflow_dispatch:
+    inputs:
+      coba:
+        description: 'Coba saja: tampilkan yang akan dihapus, tanpa menghapus'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: bersihkan
+  cancel-in-progress: false
+
+env:
+  SIMPAN: '3'
+  UMUR: '14'
+
+jobs:
+  bersih:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Hapus rilis uji lama dan cache basi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COBA: ${{ inputs.coba || 'false' }}
+        run: |
+          set -euo pipefail
+          TITIK=$(gh api "repos/${GH_REPO}/git/matching-refs/tags/titik-" --jq '.[].ref' |
+                    sed 's#^refs/tags/titik-##')
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[].tag_name' |
+            grep -xE 'build-[0-9]{8}-[0-9]{6}' | LC_ALL=C sort -r > /tmp/rilis || true
+
+          LATEST=$(gh api "repos/${GH_REPO}/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if ! printf '%s' "$LATEST" | grep -qxE 'build-[0-9]{8}-[0-9]{6}'; then
+            echo "::warning::rilis Latest bukan build-* ('${LATEST:0:60}') - tidak ada rilis yang dihapus"
+            LATEST=""
+          fi
+          BATAS=$(date -u -d "${UMUR} days ago" +%Y%m%d%H%M%S)
+          n=0; hapus=0; simpan=0
+          {
+            printf '## Bersihkan%s\n\n' "$([ "$COBA" = true ] && echo ' (COBA - tidak ada yang dihapus)')"
+            printf '| rilis | keputusan |\n|---|---|\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r TAG; do
+            [ -n "$TAG" ] || continue
+            n=$((n + 1)); STAMP="${TAG#build-}"
+            if printf '%s\n' "$TITIK" | grep -qxF "$STAMP"; then
+              alasan="simpan: titik terbukti boot"
+            elif [ -z "$LATEST" ]; then
+              alasan="simpan: rilis Latest tak terbaca"
+            elif [ "$TAG" = "$LATEST" ]; then
+              alasan="simpan: rilis Latest"
+            elif [ "$n" -le "$SIMPAN" ]; then
+              alasan="simpan: ${SIMPAN} terbaru"
+            elif [ "${STAMP//-/}" -gt "$BATAS" ]; then
+              alasan="simpan: umur < ${UMUR} hari"
+            else
+              alasan="HAPUS"
+            fi
+            if [ "$alasan" = HAPUS ]; then
+              hapus=$((hapus + 1))
+              [ "$COBA" = true ] || gh release delete "$TAG" --cleanup-tag --yes
+            else
+              simpan=$((simpan + 1))
+            fi
+            printf '| `%s` | %s |\n' "$TAG" "$alasan" >> "$GITHUB_STEP_SUMMARY"
+          done < /tmp/rilis
+          printf '\nRilis: %s disimpan, %s dihapus.\n\n' "$simpan" "$hapus" >> "$GITHUB_STEP_SUMMARY"
+
+          # Simpan tepat 1 ccache terbaru milik cabang default (refs/heads/final).
+          gh cache list --key ccache-rosemary- --sort created_at --order desc \
+            --limit 100 --json id,key,ref --jq '.[] | "\(.id) \(.ref) \(.key)"' > /tmp/cache || true
+          SIMPAN_FINAL=0
+          HAS_FINAL=0
+          if grep -q ' refs/heads/final ' /tmp/cache 2>/dev/null; then HAS_FINAL=1; fi
+          c=0
+          while read -r ID REF KEY; do
+            [ -n "${ID:-}" ] || continue
+            c=$((c + 1))
+            if [ "$HAS_FINAL" = 1 ]; then
+              if [ "$REF" = "refs/heads/final" ] && [ "$SIMPAN_FINAL" = 0 ]; then
+                SIMPAN_FINAL=1
+                printf 'Cache disimpan: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+            elif [ "$c" = 1 ]; then
+              printf 'Cache disimpan: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            [ "$COBA" = true ] || gh cache delete "$ID"
+            printf 'Cache dihapus: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
+          done < /tmp/cache
