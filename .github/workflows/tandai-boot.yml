@@ -75,17 +75,20 @@ jobs:
 
           JUDUL="TERBUKTI BOOT - $TAG"
           BODY=$(gh release view "$TAG" --json body --jq .body)
-          if printf '%s' "$BODY" | head -n1 | grep -q '^\*\*TERBUKTI BOOT\*\*'; then
-            echo "Badan rilis sudah bertanda - tidak ditulis ulang."
-            printf '%s\n' "$BODY" > /tmp/body.md
-          else
-            {
-              printf '**TERBUKTI BOOT** - dikonfirmasi @%s pada %s (WIB), tag `%s`.\n' \
-                "$GITHUB_ACTOR" "$(TZ=Asia/Jakarta date '+%Y-%m-%d %H:%M')" "$TITIK"
-              if [ -n "$CATATAN" ]; then printf '\nCatatan: %s\n' "$CATATAN"; fi
-              printf '\n---\n\n%s\n' "$BODY"
-            } > /tmp/body.md
-          fi
+          case "$BODY" in
+            '**TERBUKTI BOOT'*)
+              echo "Badan rilis sudah bertanda - tidak ditulis ulang."
+              printf '%s\n' "$BODY" > /tmp/body.md
+              ;;
+            *)
+              {
+                printf '**TERBUKTI BOOT** - dikonfirmasi @%s pada %s (WIB), tag `%s`.\n' \
+                  "$GITHUB_ACTOR" "$(TZ=Asia/Jakarta date '+%Y-%m-%d %H:%M')" "$TITIK"
+                if [ -n "$CATATAN" ]; then printf '\nCatatan: %s\n' "$CATATAN"; fi
+                printf '\n---\n\n%s\n' "$BODY"
+              } > /tmp/body.md
+              ;;
+          esac
           gh release edit "$TAG" --title "$JUDUL" --notes-file /tmp/body.md
 
           SEMUA=$(gh api "repos/${GH_REPO}/git/matching-refs/tags/titik-" --jq '.[].ref' |

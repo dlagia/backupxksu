@@ -73,11 +73,13 @@ jobs:
           dup_or_miss = [k for k in req_pins if len(found_pins.get(k, [])) != 1]
           extra_pins = [k for k in found_pins if k not in req_pins]
           tahan_lines = [l for l in lines_pins if l.startswith("# TAHAN ")]
-          ok1 = (cr_pins == 0 and not bad_lines and not dup_or_miss and not extra_pins)
+          tahan_re = re.compile(r"^# TAHAN (" + "|".join(req_pins) + r") [0-9a-f]{40}([ \t].*)?$")
+          bad_tahan = [l for l in tahan_lines if not tahan_re.match(l)]
+          ok1 = (cr_pins == 0 and not bad_lines and not dup_or_miss and not extra_pins and not bad_tahan)
           rec(
               "1. Integritas pins.env",
               ok1,
-              f"LF={'OK' if cr_pins==0 else f'{cr_pins} CR'}, 7/7 pin={'OK' if not dup_or_miss else dup_or_miss}, ekstra={extra_pins}, #TAHAN={len(tahan_lines)}",
+              f"LF={'OK' if cr_pins==0 else f'{cr_pins} CR'}, 7/7 pin={'OK' if not dup_or_miss else dup_or_miss}, ekstra={extra_pins}, #TAHAN={len(tahan_lines)}" + ("" if not bad_tahan else f", #TAHAN invalid={len(bad_tahan)}"),
           )
 
           # 2. Integritas semua .github/workflows/*.yml
@@ -153,12 +155,17 @@ jobs:
               sync_errs.append("apk_sign.c tidak cocok 0x363/4359c171...")
 
           kmk = open("kernel/Makefile", encoding="utf-8").read()
-          kpkg = re.search(r"^KSU_PACKAGE_NAME := (.+)$", kmk, re.M).group(1).strip()
-          kver = int(re.search(r"DKSU_VERSION=(\d+)", kmk).group(1))
+          m_kpkg = re.search(r"^KSU_PACKAGE_NAME := (.+)$", kmk, re.M)
+          m_kver = re.search(r"DKSU_VERSION=(\d+)", kmk)
+          kpkg = m_kpkg.group(1).strip() if m_kpkg else "?"
+          kver = int(m_kver.group(1)) if m_kver else 0
           natives = open("manager/app/src/main/java/me/weishu/kernelsu/Natives.kt", encoding="utf-8").read()
-          min_kver = int(re.search(r"MINIMAL_SUPPORTED_KERNEL\s*=\s*(\d+)", natives).group(1))
-          kuapi = int(re.search(r"KERNEL_SU_UAPI_VERSION\s+(\d+)", open("kernel/include/uapi/supercall.h").read()).group(1))
-          muapi = int(re.search(r"KERNEL_SU_UAPI_VERSION\s*=\s*(\d+)", open("uapi/supercall.h").read()).group(1))
+          m_min_kver = re.search(r"MINIMAL_SUPPORTED_KERNEL\s*=\s*(\d+)", natives)
+          min_kver = int(m_min_kver.group(1)) if m_min_kver else 0
+          m_kuapi = re.search(r"KERNEL_SU_UAPI_VERSION\s+(\d+)", open("kernel/include/uapi/supercall.h").read())
+          m_muapi = re.search(r"KERNEL_SU_UAPI_VERSION\s*=\s*(\d+)", open("uapi/supercall.h").read())
+          kuapi = int(m_kuapi.group(1)) if m_kuapi else -1
+          muapi = int(m_muapi.group(1)) if m_muapi else -2
           dl = open("manager/app/src/main/java/me/weishu/kernelsu/ui/util/Downloader.kt", encoding="utf-8").read()
           if "https://api.github.com/repos/dlagia/backupxksu/releases/latest" not in dl:
               sync_errs.append("Downloader.kt tidak menunjuk dlagia/backupxksu")
@@ -186,38 +193,41 @@ jobs:
 
           # 4. Dry-run patch Najip 0002 + anchor SELinux timing terhadap kernel/ lokal
           dry_errs = []
-          najip_sha = found_pins["NAJIP_PIN"][0]
-          with tempfile.TemporaryDirectory() as td:
-              dst = os.path.join(td, "KernelSU")
-              shutil.copytree("kernel", os.path.join(dst, "kernel"))
-              p0002 = os.path.join(td, "0002.patch")
-              url = f"https://raw.githubusercontent.com/Najip/KernelSU_SUSFS_Samsung_SM-A325X/{najip_sha}/patches/kernelsu/0002-susfs-lifecycle-calls.patch"
-              dl_p = subprocess.run(["curl", "-fLSs", "--retry", "3", url, "-o", p0002], capture_output=True)
-              if dl_p.returncode != 0:
-                  tgz = os.path.join(td, f"najip-{najip_sha[:12]}.tar.gz")
-                  fb = subprocess.run(["gh", "release", "download", "arsip-sumber", "--repo", os.environ["GH_REPO"], "--pattern", f"najip-{najip_sha[:12]}.tar.gz", "--dir", td, "--clobber"], capture_output=True)
-                  if fb.returncode == 0:
-                      with open(p0002, "wb") as out:
-                          subprocess.run(["tar", "-xzf", tgz, "-O", "--wildcards", "*/patches/kernelsu/0002-susfs-lifecycle-calls.patch"], stdout=out, check=True)
-              if not os.path.exists(p0002) or os.path.getsize(p0002) == 0:
-                  dry_errs.append("gagal mengunduh Najip 0002 (upstream & arsip-sumber)")
-              else:
-                  h = hashlib.sha256(open(p0002, "rb").read()).hexdigest()
-                  if h != "c4f70fb4ef510bbf06e9fc215e64aababe751573f0b8c851d93881cd322990bf":
-                      dry_errs.append(f"sha256 Najip 0002 berubah: {h}")
+          najip_sha = (found_pins.get("NAJIP_PIN") or [""])[0]
+          if not najip_sha:
+              dry_errs.append("NAJIP_PIN hilang di pins.env")
+          else:
+              with tempfile.TemporaryDirectory() as td:
+                  dst = os.path.join(td, "KernelSU")
+                  shutil.copytree("kernel", os.path.join(dst, "kernel"))
+                  p0002 = os.path.join(td, "0002.patch")
+                  url = f"https://raw.githubusercontent.com/Najip/KernelSU_SUSFS_Samsung_SM-A325X/{najip_sha}/patches/kernelsu/0002-susfs-lifecycle-calls.patch"
+                  dl_p = subprocess.run(["curl", "-fLSs", "--retry", "3", url, "-o", p0002], capture_output=True)
+                  if dl_p.returncode != 0:
+                      tgz = os.path.join(td, f"najip-{najip_sha[:12]}.tar.gz")
+                      fb = subprocess.run(["gh", "release", "download", "arsip-sumber", "--repo", os.environ["GH_REPO"], "--pattern", f"najip-{najip_sha[:12]}.tar.gz", "--dir", td, "--clobber"], capture_output=True)
+                      if fb.returncode == 0:
+                          with open(p0002, "wb") as out:
+                              subprocess.run(["tar", "-xzf", tgz, "-O", "--wildcards", "*/patches/kernelsu/0002-susfs-lifecycle-calls.patch"], stdout=out, check=True)
+                  if not os.path.exists(p0002) or os.path.getsize(p0002) == 0:
+                      dry_errs.append("gagal mengunduh Najip 0002 (upstream & arsip-sumber)")
                   else:
-                      pr = subprocess.run(["patch", "-d", dst, "-p1", "--no-backup-if-mismatch", "-F2"], stdin=open(p0002, "rb"), capture_output=True, text=True)
-                      if pr.returncode != 0:
-                          dry_errs.append(f"patch 0002 gagal: {pr.stderr.strip()}")
-                      for rel, anc in (
-                          ("kernel/selinux/sepolicy.c", "\ttype->primary = 1;\n\ttype->value = value;\n\ttype->attribute = attr;\n"),
-                          ("kernel/feature/selinux_hide.h", "static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, const bool types_only)\n"),
-                          ("kernel/feature/selinux_hide.c", "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n\t\tmsleep(1000);\n"),
-                          ("kernel/feature/selinux_hide_arm64.c", "static void *security_context_to_sid_core_fn __read_mostly = nullptr;\n"),
-                      ):
-                          txt = open(os.path.join(dst, rel), encoding="utf-8").read()
-                          if txt.count(anc) != 1:
-                              dry_errs.append(f"anchor SELinux timing hilang di {rel}")
+                      h = hashlib.sha256(open(p0002, "rb").read()).hexdigest()
+                      if h != "c4f70fb4ef510bbf06e9fc215e64aababe751573f0b8c851d93881cd322990bf":
+                          dry_errs.append(f"sha256 Najip 0002 berubah: {h}")
+                      else:
+                          pr = subprocess.run(["patch", "-d", dst, "-p1", "--no-backup-if-mismatch", "-F2"], stdin=open(p0002, "rb"), capture_output=True, text=True)
+                          if pr.returncode != 0:
+                              dry_errs.append(f"patch 0002 gagal: {pr.stderr.strip()}")
+                          for rel, anc in (
+                              ("kernel/selinux/sepolicy.c", "\ttype->primary = 1;\n\ttype->value = value;\n\ttype->attribute = attr;\n"),
+                              ("kernel/feature/selinux_hide.h", "static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, const bool types_only)\n"),
+                              ("kernel/feature/selinux_hide.c", "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n\t\tmsleep(1000);\n"),
+                              ("kernel/feature/selinux_hide_arm64.c", "static void *security_context_to_sid_core_fn __read_mostly = nullptr;\n"),
+                          ):
+                              txt = open(os.path.join(dst, rel), encoding="utf-8").read()
+                              if txt.count(anc) != 1:
+                                  dry_errs.append(f"anchor SELinux timing hilang di {rel}")
           rec(
               "4. Dry-run Najip 0002 + anchor SELinux timing",
               len(dry_errs) == 0,
@@ -231,14 +241,17 @@ jobs:
           else:
               names = {a["name"] for a in json.loads(ar.stdout).get("assets", [])}
               cek_arsip = [
-                  ("kernel", found_pins["KERNEL_PIN"][0]),
-                  ("susfs", found_pins["SUSFS_PIN"][0]),
-                  ("najip", found_pins["NAJIP_PIN"][0]),
-                  ("nomount", found_pins["NOMOUNT_PIN"][0]),
-                  ("nomount-loader", found_pins["NOMOUNT_LOADER_PIN"][0]),
-                  ("ak3", found_pins["AK3_PIN"][0]),
+                  (nm, (found_pins.get(pk) or [""])[0])
+                  for nm, pk in (
+                      ("kernel", "KERNEL_PIN"),
+                      ("susfs", "SUSFS_PIN"),
+                      ("najip", "NAJIP_PIN"),
+                      ("nomount", "NOMOUNT_PIN"),
+                      ("nomount-loader", "NOMOUNT_LOADER_PIN"),
+                      ("ak3", "AK3_PIN"),
+                  )
               ]
-              missing = [f"{nm}-{sha[:12]}.tar.gz" for nm, sha in cek_arsip if f"{nm}-{sha[:12]}.tar.gz" not in names]
+              missing = [f"{nm}-{(sha[:12] if sha else 'MISSING')}.tar.gz" for nm, sha in cek_arsip if not sha or f"{nm}-{sha[:12]}.tar.gz" not in names]
               rec(
                   "5. Cadangan arsip-sumber",
                   len(missing) == 0,

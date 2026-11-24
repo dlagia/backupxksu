@@ -120,14 +120,14 @@ jobs:
             fi
           fi
 
-          # Penjaga # TAHAN: menolak tanpa peduli paksa.
-          grep -E "^# TAHAN [A-Za-z0-9_-]+ [0-9a-f]{40}([[:space:]].*)?$" pins.env \
+          # Penjaga # TAHAN: menolak tanpa peduli paksa (khusus komponen $NAMA).
+          grep -E "^# TAHAN ${NAMA} [0-9a-f]{40}([[:space:]].*)?$" pins.env \
             > /tmp/baris_tahan.txt || true
           TAHAN=""
           RELASI=""
           while read -r BARIS_TAHAN; do
             [ -n "$BARIS_TAHAN" ] || continue
-            SHA_TAHAN="$(printf '%s' "$BARIS_TAHAN" | grep -oE '[0-9a-f]{40}' | head -1)"
+            SHA_TAHAN="$(printf '%s' "$BARIS_TAHAN" | awk '{print $3}')"
             if [ "$SHA_TAHAN" = "$BARU" ]; then
               TAHAN="$BARIS_TAHAN"
               RELASI="SHA tujuan PERSIS SHA yang ditahan"
@@ -189,7 +189,8 @@ jobs:
 
           STATUS="$(echo "$CMP" | jq -r .status)"
           MAJU="$(echo "$CMP" | jq -r .ahead_by)"
-          BERKAS="$(echo "$CMP" | jq -r '.files[]?.filename')"
+          BERKAS="$(echo "$CMP" | jq -r '.files[]? | .filename, (.previous_filename // empty)' | sort -u)"
+          N_BERKAS="$(echo "$CMP" | jq -r '.files | length // 0')"
           if [ "$STATUS" = "diverged" ]; then
             CMP_BALIK="$(gh api "repos/$REPO/compare/$BARU...$LAMA" 2>/dev/null || true)"
             if [ "$(echo "$CMP_BALIK" | jq -r '.status // empty' 2>/dev/null || true)" != "diverged" ]; then
@@ -203,14 +204,13 @@ jobs:
               fi
               echo "PAKSA aktif - diteruskan tanpa menilai commit sisi pin yang hilang."
             else
-              BERKAS_HILANG="$(echo "$CMP_BALIK" | jq -r '.files[]?.filename')"
-              N_HILANG="$(echo "$BERKAS_HILANG" | grep -c . || true)"
+              BERKAS_HILANG="$(echo "$CMP_BALIK" | jq -r '.files[]? | .filename, (.previous_filename // empty)' | sort -u)"
+              N_HILANG="$(echo "$CMP_BALIK" | jq -r '.files | length // 0')"
               echo "commit sisi pin yang HILANG: $(echo "$CMP_BALIK" | jq -r .ahead_by), ${N_HILANG:-0} file"
               BERKAS="$(printf '%s\n%s\n' "$BERKAS" "$BERKAS_HILANG" | grep . | sort -u || true)"
               if [ "${N_HILANG:-0}" -ge 300 ]; then N_BERKAS_PAKSA_300=1; fi
             fi
           fi
-          N_BERKAS="$(echo "$BERKAS" | grep -c . || true)"
           KENA="$(echo "$BERKAS" | grep -cE "$SENSITIF" || true)"
           : "${N_BERKAS:=0}" "${KENA:=0}"
           if [ "${N_BERKAS_PAKSA_300:-0}" = "1" ] && [ "$N_BERKAS" -lt 300 ]; then N_BERKAS=300; fi
@@ -226,7 +226,7 @@ jobs:
           fi
           if [ "$KENA" -gt 0 ]; then
             echo "File sensitif yang tersentuh:"
-            echo "$BERKAS" | grep -E "$SENSITIF" | head -20 | sed 's/^/  - /'
+            printf '%s\n' "$BERKAS" | awk -v re="$SENSITIF" '$0 ~ re { if (++n <= 20) print "  - " $0 }'
             if [ "$KENA" -gt 20 ]; then
               echo "  - ... dan $((KENA - 20)) lagi"
             fi

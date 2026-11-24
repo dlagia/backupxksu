@@ -110,6 +110,9 @@ jobs:
               printf 'Cache disimpan: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
-            [ "$COBA" = true ] || gh cache delete "$ID"
-            printf 'Cache dihapus: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$COBA" = true ] || gh cache delete "$ID"; then
+              printf 'Cache dihapus: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::gagal hapus cache $ID ($KEY)"
+            fi
           done < /tmp/cache

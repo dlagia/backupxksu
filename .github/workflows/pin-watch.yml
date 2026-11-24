@@ -97,7 +97,7 @@ jobs:
               bawa=""
               while read -r baris_tahan; do
                 [ -n "$baris_tahan" ] || continue
-                sha_tahan=$(printf '%s' "$baris_tahan" | grep -oE '[0-9a-f]{40}' | head -1)
+                sha_tahan=$(printf '%s' "$baris_tahan" | awk '{print $3}')
                 if [ "$sha_tahan" = "$pin" ]; then
                   bawa="pin PERSIS SHA yang ditahan"
                   break
@@ -117,7 +117,7 @@ jobs:
                   bawa="\`${sha_tahan:0:9}\` LELUHUR pin ($st_tahan, behind_by 0) - kodenya ikut dikompilasi"
                   break
                 fi
-              done < <(grep -E "^# TAHAN [A-Za-z0-9_-]+ [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
+              done < <(grep -E "^# TAHAN ${pola_nama} [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
               if [ -n "$bawa" ]; then
                 printf '| %s | `%s` | `%s` | di HEAD | **PERLU AUDIT** - pin membawa SHA yang ditahan: %s. Audit ulang lalu hapus baris `# TAHAN`-nya, atau turunkan pin |\n' \
                   "$nama" "${pin:0:9}" "${head:0:9}" "$bawa" >> "$TABEL"
@@ -144,13 +144,14 @@ jobs:
             fi
             maju=$(echo "$cmp_json" | jq -r '.ahead_by')
             mundur=$(echo "$cmp_json" | jq -r '.behind_by')
-            berkas=$(echo "$cmp_json" | jq -r '.files[]?.filename')
-            n_berkas=$(echo "$berkas" | grep -c . || true)
+            berkas=$(echo "$cmp_json" | jq -r '.files[]? | .filename, (.previous_filename // empty)' | sort -u)
+            n_berkas=$(echo "$cmp_json" | jq -r '.files | length // 0')
             kena=$(echo "$berkas" | grep -cE "$sensitif" || true)
             : "${n_berkas:=0}" "${kena:=0}"
 
             aman=1
             hilang_baris=""
+            k_hilang=""
             if [ "$status" = "diverged" ]; then
               ket="**ORPHAN** (diverged, maju $maju mundur $mundur)"
               echo 1 > /tmp/perlu_audit
@@ -161,12 +162,12 @@ jobs:
                 cmp_balik=$(gh api "repos/$repo/compare/$head...$pin" 2>/dev/null || true)
               fi
               if [ "$(echo "$cmp_balik" | jq -r '.status // empty' 2>/dev/null || true)" = "diverged" ]; then
-                b_hilang=$(echo "$cmp_balik" | jq -r '.files[]?.filename')
-                n_hilang=$(echo "$b_hilang" | grep -c . || true)
+                b_hilang=$(echo "$cmp_balik" | jq -r '.files[]? | .filename, (.previous_filename // empty)' | sort -u)
+                n_hilang=$(echo "$cmp_balik" | jq -r '.files | length // 0')
                 k_hilang=$(echo "$b_hilang" | grep -cE "$sensitif" || true)
                 hilang_baris="- commit sisi pin yang HILANG kalau dinaikkan: $mundur, file: ${n_hilang:-0}, yang sensitif: **${k_hilang:-0}**"
                 if [ "${k_hilang:-0}" -gt 0 ]; then
-                  hilang_baris="$hilang_baris ($(echo "$b_hilang" | grep -E "$sensitif" | head -5 | sed 's/^/`/; s/$/`/' | paste -sd, - || true)"
+                  hilang_baris="$hilang_baris ($(echo "$b_hilang" | awk -v re="$sensitif" '$0 ~ re { if (++n <= 5) printf "%s`%s`", (n>1?",":""), $0 }')"
                   if [ "$k_hilang" -gt 5 ]; then
                     hilang_baris="$hilang_baris, ... dan $((k_hilang - 5)) lagi"
                   fi
@@ -187,6 +188,10 @@ jobs:
               vonis="**PERLU AUDIT** - upstream mundur; \"menaikkan\" pin ini justru MENURUNKANNYA"
               echo 1 > /tmp/perlu_audit
               aman=0
+            elif [ "$status" = "diverged" ]; then
+              vonis="**PERLU AUDIT** - cabang orphan/force-push (hilang ${mundur} commit, ${k_hilang:-?} file sensitif sisi pin, ${kena} sisi HEAD)"
+              echo 1 > /tmp/perlu_audit
+              aman=0
             elif [ "$n_berkas" -ge 300 ]; then
               vonis="**PERLU AUDIT** - daftar file terpotong di $n_berkas (batas API), $kena sensitif di antara yang terlihat"
               echo 1 > /tmp/perlu_audit
@@ -203,7 +208,7 @@ jobs:
             ditahan=0
             while read -r baris_tahan; do
               [ -n "$baris_tahan" ] || continue
-              sha_tahan=$(printf '%s' "$baris_tahan" | grep -oE '[0-9a-f]{40}' | head -1)
+              sha_tahan=$(printf '%s' "$baris_tahan" | awk '{print $3}')
               relasi=""
               if [ "$sha_tahan" = "$head" ]; then
                 relasi="HEAD PERSIS SHA yang ditahan"
@@ -233,7 +238,7 @@ jobs:
               tahan_info="$baris_tahan"
               ditahan=1
               break
-            done < <(grep -E "^# TAHAN [A-Za-z0-9_-]+ [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
+            done < <(grep -E "^# TAHAN ${pola_nama} [0-9a-f]{40}([[:space:]].*)?$" "$WF" || true)
 
             printf '| %s | `%s` | `%s` | %s | %s |\n' \
               "$nama" "${pin:0:9}" "${head:0:9}" "$ket" "$vonis" >> "$TABEL"
@@ -248,7 +253,7 @@ jobs:
               fi
               if [ "$kena" -gt 0 ]; then
                 printf -- '- file sensitifnya:\n'
-                echo "$berkas" | grep -E "$sensitif" | head -20 | sed 's/^/  - `/; s/$/`/'
+                printf '%s\n' "$berkas" | awk -v re="$sensitif" '$0 ~ re { if (++n <= 20) printf "  - `%s`\n", $0 }'
                 if [ "$kena" -gt 20 ]; then
                   printf -- '  - ... dan %s lagi (daftar dipotong di 20; lengkapnya di diff)\n' "$((kena - 20))"
                 fi

@@ -51,6 +51,7 @@ on:
       - 'kernel/**'
       - 'manager/**'
       - 'userspace/ksud/**'
+      - 'userspace/ksuinit/**'
       - 'uapi/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -140,15 +141,15 @@ jobs:
               alasan="compare terhadap ${LATEST_TAG} berstatus '${ST:-kosong}' - bangun lengkap"
               return
             fi
-            BERKAS=$(printf '%s' "$CMP" | jq -r '.files[]?.filename' 2>/dev/null || true)
-            N_BERKAS=$(printf '%s\n' "$BERKAS" | grep -c . || true)
+            BERKAS=$(printf '%s' "$CMP" | jq -r '.files[]? | .filename, (.previous_filename // empty)' 2>/dev/null | sort -u || true)
+            N_BERKAS=$(printf '%s' "$CMP" | jq -r '.files | length // 0' 2>/dev/null || true)
             if [ "${N_BERKAS:-0}" -ge 300 ]; then
               alasan="daftar berkas terpotong di 300 oleh API - bangun lengkap"
               return
             fi
 
             K_HIT=$(printf '%s\n' "$BERKAS" | grep -cE '^(kernel/|\.github/workflows/build-all\.yml$)' || true)
-            M_HIT=$(printf '%s\n' "$BERKAS" | grep -cE '^(manager/|userspace/ksud/|uapi/|Cargo\.(toml|lock)$|repack_apk\.py$|\.github/workflows/(build-all|ksud)\.yml$|\.github/scripts/setup-rust-build\.sh$)' || true)
+            M_HIT=$(printf '%s\n' "$BERKAS" | grep -cE '^(manager/|userspace/(ksud|ksuinit)/|uapi/|Cargo\.(toml|lock)$|repack_apk\.py$|\.github/workflows/(build-all|ksud)\.yml$|\.github/scripts/setup-rust-build\.sh$)' || true)
 
             # Periksa perubahan nilai 7 pin eksternal di pins.env (abaikan komentar).
             ambil_pins() {
@@ -242,7 +243,7 @@ jobs:
   # ============================================================
   build-kernel:
     needs: gerbang
-    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_kernel != '0' }}
+    if: ${{ !cancelled() && needs.gerbang.result == 'success' && needs.gerbang.outputs.lanjut == '1' && needs.gerbang.outputs.build_kernel == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -320,6 +321,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          KERNEL_OK=0
           if git clone --depth=1 -b rosemary-13 \
                https://github.com/dlagia/android_kernel_xiaomi_rosemary.git kernel; then
             KERNEL_ACT="$(git -C kernel rev-parse HEAD)"
@@ -328,12 +330,14 @@ jobs:
               git -C kernel fetch --depth=1 origin "$KERNEL_PIN" && git -C kernel checkout -q FETCH_HEAD || true
               KERNEL_ACT="$(git -C kernel rev-parse HEAD)"
             fi
-            test "$KERNEL_ACT" = "$KERNEL_PIN" || {
-              echo "ERROR: source kernel bukan commit pin ($KERNEL_PIN), aktual: $KERNEL_ACT"
-              exit 1
-            }
-          else
-            echo "[!] Clone kernel gagal - fallback ke arsip-sumber (kernel-${KERNEL_PIN:0:12}.tar.gz)"
+            if [ "$KERNEL_ACT" = "$KERNEL_PIN" ]; then
+              KERNEL_OK=1
+            else
+              echo "[!] Commit pin kernel ($KERNEL_PIN) tidak ditemukan di upstream (aktual: $KERNEL_ACT)"
+            fi
+          fi
+          if [ "$KERNEL_OK" != "1" ]; then
+            echo "[!] Fallback kernel ke arsip-sumber (kernel-${KERNEL_PIN:0:12}.tar.gz)"
             rm -rf kernel
             gh release download arsip-sumber --repo "$GH_REPO" \
               --pattern "kernel-${KERNEL_PIN:0:12}.tar.gz" --dir /tmp --clobber
@@ -599,8 +603,16 @@ jobs:
               r'#endif\n\n(\tsmaps_walk\.private = mss;\n)')
           n = len(misplaced.findall(s))
           if n == 1:
-              s = misplaced.sub(lambda m: "\n" + m.group(1), s)
-              print("task_mmu: guard SUS_MAP salah tempat di smap_gather_stats() dihapus")
+              s = misplaced.sub(
+                  lambda m: (
+                      "\n#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                      "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                      "\t\treturn;\n"
+                      "#endif\n\n" + m.group(1)
+                  ),
+                  s,
+              )
+              print("task_mmu: guard SUS_MAP di smap_gather_stats() diperbaiki (return; agar smaps_rollup ikut tersembunyi)")
           elif n > 1:
               sys.exit("task_mmu: guard salah tempat ketemu %d kali" % n)
 
@@ -797,6 +809,73 @@ jobs:
                   s = s.replace(kfr_bad, kfr_ok)
                   print(f"susfs.c: {n_kfr} panggilan kfree_rcu(old_bitmap, rcu) dijaga if (old_bitmap)")
                   changed = True
+              # 4.14 fsnotify_final_mark_destroy() memanggil group->ops->free_mark(mark) tanpa NULL check
+              ops_old = (
+                  "static const struct fsnotify_ops fsnotify_ops = {\n"
+                  "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)\n"
+                  "\t.handle_inode_event = susfs_handle_sdcard_inode_event,\n"
+                  "#else\n"
+                  "\t.handle_event = susfs_handle_sdcard_inode_event,\n"
+                  "#endif\n"
+                  "};\n"
+              )
+              ops_new = (
+                  "static void __maybe_unused m_free(struct fsnotify_mark *m);\n\n"
+                  "static const struct fsnotify_ops fsnotify_ops = {\n"
+                  "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)\n"
+                  "\t.handle_inode_event = susfs_handle_sdcard_inode_event,\n"
+                  "#else\n"
+                  "\t.handle_event = susfs_handle_sdcard_inode_event,\n"
+                  "#endif\n"
+                  "#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)\n"
+                  "\t.free_mark = m_free,\n"
+                  "#endif\n"
+                  "};\n"
+              )
+              if ".free_mark = m_free," not in s and ops_old in s:
+                  need(s, ops_old, 'fs/susfs.c', 'fsnotify_ops missing free_mark')
+                  s = s.replace(ops_old, ops_new, 1)
+                  print("susfs.c: pasang .free_mark = m_free pada fsnotify_ops (>= 4.12)")
+                  changed = True
+              # Lepas refcnt pembuatan mark setelah fsnotify_add_mark() sukses agar group/mark tidak bocor
+              mark_old = (
+                  "\tif (ret) {\n"
+                  "\t\tfsnotify_put_mark(m);\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\t}\n"
+                  "\t*out = m;\n"
+                  "\treturn 0;\n"
+              )
+              mark_new = (
+                  "\tif (ret) {\n"
+                  "\t\tfsnotify_put_mark(m);\n"
+                  "\t\treturn -EINVAL;\n"
+                  "\t}\n"
+                  "\tfsnotify_put_mark(m);\n"
+                  "\t*out = NULL;\n"
+                  "\treturn 0;\n"
+              )
+              if mark_new not in s and mark_old in s:
+                  need(s, mark_old, 'fs/susfs.c', 'add_mark_on_inode creation ref leak')
+                  s = s.replace(mark_old, mark_new, 1)
+                  print("susfs.c: lepas creation ref fsnotify_put_mark(m) setelah add_mark sukses")
+                  changed = True
+              # Bebaskan fsnotify_group bila watch_one_dir(&g_watch) gagal
+              mon_old = "\tret = watch_one_dir(&g_watch);\n\n\tSUSFS_LOGI(\"ret: %d\\n\", ret);\n"
+              mon_new = (
+                  "\tret = watch_one_dir(&g_watch);\n"
+                  "\tif (ret) {\n"
+                  "\t\tstruct fsnotify_group *grp = xchg(&g, NULL);\n"
+                  "\t\tif (grp)\n"
+                  "\t\t\tfsnotify_destroy_group(grp);\n"
+                  "\t}\n\n"
+                  "\tSUSFS_LOGI(\"ret: %d\\n\", ret);\n"
+              )
+              if mon_new not in s and mon_old in s:
+                  need(s, mon_old, 'fs/susfs.c', 'susfs_sdcard_monitor_fn group leak')
+                  s = s.replace(mon_old, mon_new, 1)
+                  print("susfs.c: bebaskan fsnotify_group jika watch_one_dir gagal")
+                  changed = True
               return s if changed else None
 
           def fix_avc_leak(s):
@@ -829,11 +908,29 @@ jobs:
 
           FD_OLD = "\t\tgoto orig_flow;\n\t}\norig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
           FD_NEW = "\t\tgoto orig_flow;\n\t\t}\n\t}\norig_flow:\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+          DPATH_FD_OLD = "\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n\t\t\tif (!dpath) {\n"
+          DPATH_FD_NEW = "\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n\t\t\tif (IS_ERR(dpath)) {\n"
           def fix_fd(s):
-              if FD_NEW in s:
+              changed = False
+              if FD_NEW not in s:
+                  need(s, FD_OLD, 'fs/proc/fd.c', 'goto orig_flow')
+                  s = s.replace(FD_OLD, FD_NEW, 1)
+                  changed = True
+              if DPATH_FD_OLD in s:
+                  need(s, DPATH_FD_OLD, 'fs/proc/fd.c', 'd_path IS_ERR check')
+                  s = s.replace(DPATH_FD_OLD, DPATH_FD_NEW, 1)
+                  print("fd.c: ganti if (!dpath) -> if (IS_ERR(dpath))")
+                  changed = True
+              return s if changed else None
+
+          DPATH_FDINFO_OLD = "\t\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n\t\t\t\tif (!dpath) {\n"
+          DPATH_FDINFO_NEW = "\t\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n\t\t\t\tif (IS_ERR(dpath)) {\n"
+          def fix_fdinfo(s):
+              if DPATH_FDINFO_OLD not in s:
                   return None
-              need(s, FD_OLD, 'fs/proc/fd.c', 'goto orig_flow')
-              return s.replace(FD_OLD, FD_NEW, 1)
+              need(s, DPATH_FDINFO_OLD, 'fs/notify/fdinfo.c', 'd_path IS_ERR check')
+              print("fdinfo.c: ganti if (!dpath) -> if (IS_ERR(dpath))")
+              return s.replace(DPATH_FDINFO_OLD, DPATH_FDINFO_NEW, 1)
 
           SUPER_OLD = ("\t\t\tdev = ida_simple_get(&unnamed_dev_ida, DEFAULT_KSU_MNT_MINOR_DEV,\n"
                        "\t\t\t\t\t     (1 << MINORBITS), GFP_ATOMIC);\n")
@@ -859,17 +956,42 @@ jobs:
                     "\t\tif (res < 0)\n"
                     "\t\t\tgoto out_free_cache;\n"
                     "\t\tres = mnt->mnt_id;\n")
+          VFS_MNT_OLD = (
+              "\tif (!mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {\n"
+              "\t\tmntput(&mnt->mnt);\n"
+              "\t\tunlock_mount_hash();\n"
+              "\t\treturn vfsmnt;\n"
+              "\t}\n"
+          )
+          VFS_MNT_NEW = (
+              "\tif (!mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {\n"
+              "\t\tstruct vfsmount *bad_mnt = &mnt->mnt;\n"
+              "\t\tmntget(vfsmnt);\n"
+              "\t\tdget(vfsmnt->mnt_root);\n"
+              "\t\tunlock_mount_hash();\n"
+              "\t\tmntput(bad_mnt);\n"
+              "\t\treturn vfsmnt;\n"
+              "\t}\n"
+          )
           def fix_namespace_ida(s):
-              if "ida_get_new_above(&mnt_id_ida, DEFAULT_KSU_MNT_ID" in s or "ida_simple_get(&mnt_id_ida" not in s:
-                  return None
-              need(s, NS_OLD, 'fs/namespace.c', 'ida_simple_get mnt_id_ida')
-              print("namespace.c: mnt_id ksu memakai ida_pre_get+ida_get_new_above di bawah mnt_id_lock")
-              return s.replace(NS_OLD, NS_NEW, 1)
+              changed = False
+              if "ida_get_new_above(&mnt_id_ida, DEFAULT_KSU_MNT_ID" not in s and "ida_simple_get(&mnt_id_ida" in s:
+                  need(s, NS_OLD, 'fs/namespace.c', 'ida_simple_get mnt_id_ida')
+                  print("namespace.c: mnt_id ksu memakai ida_pre_get+ida_get_new_above di bawah mnt_id_lock")
+                  s = s.replace(NS_OLD, NS_NEW, 1)
+                  changed = True
+              if VFS_MNT_OLD in s:
+                  need(s, VFS_MNT_OLD, 'fs/namespace.c', 'susfs_get_non_sus_vfsmnt_from_vfsmnt refcount')
+                  print("namespace.c: perbaiki refcount & unlock_mount_hash sebelum mntput pada susfs_get_non_sus_vfsmnt_from_vfsmnt")
+                  s = s.replace(VFS_MNT_OLD, VFS_MNT_NEW, 1)
+                  changed = True
+              return s if changed else None
 
           rw('fs/stat.c', fix_stat)
           rw('fs/statfs.c', fix_statfs)
           rw('fs/susfs.c', fix_susfs)
           rw('fs/proc/fd.c', fix_fd)
+          rw('fs/notify/fdinfo.c', fix_fdinfo)
           rw('fs/super.c', fix_super_ida)
           rw('fs/namespace.c', fix_namespace_ida)
           rw('security/selinux/avc.c', fix_avc_leak)
@@ -895,21 +1017,27 @@ jobs:
                   err.append(f"fs/susfs.c {_m} tidak terdefinisi di kedua cabang ENABLE_LOG")
           if "\tsynchronize_rcu();\n\tkfree_rcu(old_bitmap, rcu);\n" in su:
               err.append("fs/susfs.c masih ada kfree_rcu(old_bitmap, rcu) tanpa if (old_bitmap)")
+          if ".free_mark = m_free," not in su:
+              err.append("fs/susfs.c fsnotify_ops belum punya .free_mark = m_free")
           fd = rd('fs/proc/fd.c')
           if fd.count('{') != fd.count('}'): err.append("fs/proc/fd.c brace tidak seimbang")
+          if DPATH_FD_OLD in fd: err.append("fs/proc/fd.c masih pakai if (!dpath)")
+          fdi = rd('fs/notify/fdinfo.c')
+          if DPATH_FDINFO_OLD in fdi: err.append("fs/notify/fdinfo.c masih pakai if (!dpath)")
           sp = rd('fs/super.c')
           if 'ida_simple_get(&unnamed_dev_ida' in sp and SUPER_NEW not in sp: err.append("fs/super.c ida race")
           if sp.count('spin_lock(&unnamed_dev_lock);') != sp.count('spin_unlock(&unnamed_dev_lock);'): err.append("fs/super.c lock tak seimbang")
           ns = rd('fs/namespace.c')
           if 'ida_simple_get(&mnt_id_ida' in ns: err.append("fs/namespace.c ida race")
+          if VFS_MNT_OLD in ns: err.append("fs/namespace.c susfs_get_non_sus_vfsmnt_from_vfsmnt masih bocor/underflow refcount")
           if ns.count('spin_lock(&mnt_id_lock);') != ns.count('spin_unlock(&mnt_id_lock);'): err.append("fs/namespace.c lock tak seimbang")
           avc = rd('security/selinux/avc.c')
           if 'susfs_ksu_sid && tsid == susfs_ksu_sid' not in avc: err.append("security/selinux/avc.c tanpa guard susfs_ksu_sid != 0")
-          for _p, _t in (('fs/super.c', sp), ('fs/namespace.c', ns), ('security/selinux/avc.c', avc)):
+          for _p, _t in (('fs/super.c', sp), ('fs/namespace.c', ns), ('security/selinux/avc.c', avc), ('fs/notify/fdinfo.c', fdi)):
               if _t.count('{') != _t.count('}'): err.append(f"{_p} brace tidak seimbang")
           if err:
               sys.exit("susfs-fix GAGAL: " + "; ".join(err))
-          print("susfs-fix: OK, 7 file SUSFS diverifikasi")
+          print("susfs-fix: OK, 8 file SUSFS diverifikasi")
           FIX_SUSFS_414_PY
 
           # ---- Tulis glue parent-kernel xxKSU <-> SUSFS v2.4.0 ----
@@ -2089,12 +2217,29 @@ jobs:
           a, b = fungsi(s, 'static void remove_waiter(struct rt_mutex *lock,')
           rw = s[a:b]
           if 'waiter_task' not in rw:
-              rw = ganti(rw, '\tstruct task_struct *owner = rt_mutex_owner(lock);\n',
-                         '\tstruct task_struct *owner = rt_mutex_owner(lock);\n\tstruct task_struct *waiter_task = waiter->task;\n', 'owner')
               rw = ganti(rw,
-                         '\traw_spin_lock(&current->pi_lock);\n\trt_mutex_dequeue(lock, waiter);\n\tcurrent->pi_blocked_on = NULL;\n\traw_spin_unlock(&current->pi_lock);\n',
-                         '\tif (!waiter_task) /* never enqueued */\n\t\treturn;\n\n\traw_spin_lock(&waiter_task->pi_lock);\n\trt_mutex_dequeue(lock, waiter);\n\twaiter_task->pi_blocked_on = NULL;\n\traw_spin_unlock(&waiter_task->pi_lock);\n',
-                         'dequeue current')
+                         '\tbool is_top_waiter = (waiter == rt_mutex_top_waiter(lock));\n'
+                         '\tstruct task_struct *owner = rt_mutex_owner(lock);\n'
+                         '\tstruct rt_mutex *next_lock;\n\n'
+                         '\tlockdep_assert_held(&lock->wait_lock);\n\n'
+                         '\traw_spin_lock(&current->pi_lock);\n'
+                         '\trt_mutex_dequeue(lock, waiter);\n'
+                         '\tcurrent->pi_blocked_on = NULL;\n'
+                         '\traw_spin_unlock(&current->pi_lock);\n',
+                         '\tstruct task_struct *waiter_task = waiter->task;\n'
+                         '\tbool is_top_waiter;\n'
+                         '\tstruct task_struct *owner;\n'
+                         '\tstruct rt_mutex *next_lock;\n\n'
+                         '\tlockdep_assert_held(&lock->wait_lock);\n\n'
+                         '\tif (!waiter_task) /* never enqueued */\n'
+                         '\t\treturn;\n\n'
+                         '\tis_top_waiter = (waiter == rt_mutex_top_waiter(lock));\n'
+                         '\towner = rt_mutex_owner(lock);\n\n'
+                         '\traw_spin_lock(&waiter_task->pi_lock);\n'
+                         '\trt_mutex_dequeue(lock, waiter);\n'
+                         '\twaiter_task->pi_blocked_on = NULL;\n'
+                         '\traw_spin_unlock(&waiter_task->pi_lock);\n',
+                         'remove_waiter top_waiter+dequeue')
               rw = ganti(rw, 'next_lock, NULL, current);\n', 'next_lock, NULL, waiter_task);\n', 'prio_chain')
               if 'current' in rw: die('remove_waiter masih menyebut current')
               s = s[:a] + rw + s[b:]
@@ -2440,11 +2585,15 @@ jobs:
 
           def bl_targets(fn_name):
               i = idx[fn_name]
-              va, va_next = sym_addr(i), sym_addr(i + 1)
+              va = sym_addr(i)
+              j = i + 1
+              while j < len(syms) and sym_addr(j) == va:
+                  j += 1
+              va_next = sym_addr(j)
               insns = [struct.unpack_from("<I", img, va - base_va + k)[0] for k in range(0, va_next - va, 4)]
               targets = []
               for k, ins in enumerate(insns):
-                  if (ins & 0xfc000000) == 0x94000000:
+                  if (ins & 0x7c000000) == 0x14000000:  # BL or B (tail call)
                       imm = ins & 0x03ffffff
                       if imm & (1 << 25): imm -= (1 << 26)
                       targets.append(va + k * 4 + imm * 4)
@@ -2462,7 +2611,9 @@ jobs:
           assert ldrb_9 and ldrb_10, "string_to_context_struct missing ldrb #9/#10"
           print(f"[OK] 2/8 string_to_context_struct: ldrb #9={ldrb_9}, #10={ldrb_10}")
 
-          def find_adrp_page(fn_va, fn_insns, target_page):
+          def find_adrp_ref(fn_va, fn_insns, target_va):
+              target_page = target_va & ~0xfff
+              target_off = target_va & 0xfff
               hits = []
               for k, ins in enumerate(fn_insns):
                   if (ins & 0x9f000000) == 0x90000000:
@@ -2470,15 +2621,24 @@ jobs:
                       if imm & (1 << 20):
                           imm -= (1 << 21)
                       if (((fn_va + k * 4) & ~0xfff) + (imm << 12)) == target_page:
-                          hits.append(k)
+                          rd = ins & 0x1f
+                          for m in range(k + 1, min(len(fn_insns), k + 12)):
+                              nxt = fn_insns[m]
+                              rn = (nxt >> 5) & 0x1f
+                              if rn == rd:
+                                  # ADD (imm12), LDRB (imm12), STRB (imm12)
+                                  if ((nxt & 0xffc00000) in (0x91000000, 0x39400000, 0x39000000)) and (((nxt >> 10) & 0xfff) == target_off):
+                                      hits.append((k, m))
+                                      break
+                              if (nxt & 0x1f) == rd and (nxt & 0x9f000000) == 0x90000000:
+                                  break
               return hits
 
           # 3. security_context_to_sid_core references xxksu_selinux_hide_enabled
           va_core, _, core_insns, _ = bl_targets("security_context_to_sid_core")
-          flag_page = va_flag & ~0xfff
-          adrp_hits = find_adrp_page(va_core, core_insns, flag_page)
-          assert adrp_hits, "security_context_to_sid_core missing adrp -> xxksu_selinux_hide_enabled"
-          print(f"[OK] 3/8 security_context_to_sid_core: adrp @ {adrp_hits}")
+          adrp_hits = find_adrp_ref(va_core, core_insns, va_flag)
+          assert adrp_hits, "security_context_to_sid_core missing adrp+off -> xxksu_selinux_hide_enabled"
+          print(f"[OK] 3/8 security_context_to_sid_core: adrp+off @ {adrp_hits}")
 
           # 4. add_type writes #10
           _, _, add_insns, _ = bl_targets("add_type")
@@ -2488,9 +2648,9 @@ jobs:
 
           # 5. xxksu_parent_set_selinux_hide writes xxksu_selinux_hide_enabled
           va_set, _, set_insns, _ = bl_targets("xxksu_parent_set_selinux_hide")
-          set_hits = find_adrp_page(va_set, set_insns, flag_page)
-          assert set_hits, "xxksu_parent_set_selinux_hide missing adrp"
-          print(f"[OK] 5/8 xxksu_parent_set_selinux_hide: adrp @ {set_hits}")
+          set_hits = find_adrp_ref(va_set, set_insns, va_flag)
+          assert set_hits, "xxksu_parent_set_selinux_hide missing adrp+off"
+          print(f"[OK] 5/8 xxksu_parent_set_selinux_hide: adrp+off @ {set_hits}")
 
           # 6 & 7. sh_simple_transaction_get checks #6 only, zero legacy symbols
           _, _, stg_insns, stg_bls = bl_targets("sh_simple_transaction_get")
@@ -2498,7 +2658,7 @@ jobs:
           cmp_6 = [k for k, ins in enumerate(stg_insns) if (ins & 0xffc0001f) == 0xf100001f and ((ins >> 10) & 0xfff) == 6]
           stg_callees = [va_to_sym.get(t, hex(t)) for t in stg_bls]
           assert cmp_6 and not cmp_5 and "kick_all_cpus_sync" not in stg_callees, f"sh_simple_transaction_get bad: cmp5={cmp_5} cmp6={cmp_6} callees={stg_callees}"
-          for banned in ("do_useless_alloc", "sh_security_context_to_sid_core", "sh_security_context_to_sid_legacy", "sh_security_context_to_sid_gfp"):
+          for banned in ("do_useless_alloc", "sh_security_context_to_sid_core", "sh_security_context_to_sid_legacy", "sh_security_context_to_sid_gfp", "sh_security_context_to_sstate"):
               assert banned not in idx, f"Banned legacy symbol present: {banned}"
           print(f"[OK] 6-7/8 sh_simple_transaction_get (#6 only, callees={stg_callees}), 0 legacy symbols")
 
@@ -2520,7 +2680,7 @@ jobs:
               elif (ins & 0xff000010) == 0x54000000:
                   imm = (ins >> 5) & 0x7ffff
                   if imm & (1 << 18): back_branches.append(("BC", k, k + imm - (1 << 19)))
-          assert any(msleep_sites and b[2] <= msleep_sites[0] <= b[1] for b in back_branches), "while (ksu_vfs_read_hook) loop missing"
+          assert msleep_sites and any(b[2] <= ms <= b[1] for ms in msleep_sites for b in back_branches), "while (ksu_vfs_read_hook) loop missing"
           assert "nm_dir_lookup_tolerates_cross_sb" not in idx, "Old pre-PR131 NoMount symbol found"
           _, _, _, nml_bls = bl_targets("nm_dir_lookup")
           nml_callees = [va_to_sym.get(t, hex(t)) for t in nml_bls]
@@ -2558,15 +2718,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          AK3_OK=0
           if git clone --depth=1 -b mt6781 https://github.com/vlxlxlv/AnyKernel3.git AnyKernel3; then
             AK3_SHA="$(git -C AnyKernel3 rev-parse HEAD)"
             if [ "$AK3_SHA" != "$AK3_PIN" ]; then
               git -C AnyKernel3 fetch --depth=1 origin "$AK3_PIN" && git -C AnyKernel3 checkout -q FETCH_HEAD || true
               AK3_SHA="$(git -C AnyKernel3 rev-parse HEAD)"
             fi
-            test "$AK3_SHA" = "$AK3_PIN" || { echo "ERROR: AK3 bukan pin ($AK3_PIN)"; exit 1; }
-          else
-            echo "[!] Clone AK3 gagal - fallback ke arsip-sumber (ak3-${AK3_PIN:0:12}.tar.gz)"
+            if [ "$AK3_SHA" = "$AK3_PIN" ]; then
+              AK3_OK=1
+            else
+              echo "[!] Commit pin AK3 ($AK3_PIN) tidak ditemukan di upstream (aktual: $AK3_SHA)"
+            fi
+          fi
+          if [ "$AK3_OK" != "1" ]; then
+            echo "[!] Fallback AK3 ke arsip-sumber (ak3-${AK3_PIN:0:12}.tar.gz)"
             rm -rf AnyKernel3
             gh release download arsip-sumber --repo "$GH_REPO" \
               --pattern "ak3-${AK3_PIN:0:12}.tar.gz" --dir /tmp --clobber
@@ -2627,7 +2793,7 @@ jobs:
           ZIP="rosemary-xxksu-susfs-nomount-$(date -u +%Y%m%d-%H%M%S).zip"
           ( cd AnyKernel3 && zip -r9 "../$ZIP" . -x '.git*' )
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
-          unzip -l "$ZIP" | head -20
+          unzip -l "$ZIP" | awk 'NR<=20'
 
       - name: Siapkan ringkasan-log.txt & metadata rilis kernel
         run: |
@@ -2636,12 +2802,12 @@ jobs:
           cp -f "$ZIP" "kernel-meta/$ZIP"
           cp -f /tmp/pins.export kernel-meta/pins.export
           {
-            printf 'warning\t%s\n' "$(grep -c ' warning: ' /tmp/build.log)"
-            printf 'error\t%s\n' "$(grep -c ' error: ' /tmp/build.log)"
+            printf 'warning\t%s\n' "$(grep -c ' warning: ' /tmp/build.log || true)"
+            printf 'error\t%s\n' "$(grep -c ' error: ' /tmp/build.log || true)"
             printf 'warnings-generated\t%s\n' \
               "$(grep -oE '[0-9]+ warnings? generated' /tmp/build.log | awk '{s+=$1} END{print s+0}')"
             printf 'rej\t%s\n' "$(find kernel/patch_rejects -name '*.rej' 2>/dev/null | wc -l)"
-            grep -oE '\[-W[A-Za-z0-9_=+-]+\]' /tmp/build.log | sort | uniq -c |
+            (grep -oE '\[-W[A-Za-z0-9_=+-]+\]' /tmp/build.log || true) | sort | uniq -c |
               awk '{printf "flag %s\t%s\n", $2, $1}'
           } | LC_ALL=C sort > kernel-meta/ringkasan-log.txt
           cat > kernel-meta/kernel-meta.env <<EOF
@@ -2698,6 +2864,7 @@ jobs:
         with:
           name: rosemary-build-log
           if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 7
           path: |
             /tmp/build.log
@@ -2710,7 +2877,7 @@ jobs:
   # ============================================================
   build-ksud:
     needs: gerbang
-    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_manager != '0' }}
+    if: ${{ !cancelled() && needs.gerbang.result == 'success' && needs.gerbang.outputs.lanjut == '1' && needs.gerbang.outputs.build_manager == '1' }}
     uses: ./.github/workflows/ksud.yml
     with:
       target: aarch64-linux-android
@@ -2719,7 +2886,7 @@ jobs:
 
   build-manager:
     needs: gerbang
-    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_manager != '0' }}
+    if: ${{ !cancelled() && needs.gerbang.result == 'success' && needs.gerbang.outputs.lanjut == '1' && needs.gerbang.outputs.build_manager == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -2774,7 +2941,7 @@ jobs:
 
   repack-manager:
     needs: [gerbang, build-manager, build-ksud]
-    if: ${{ !cancelled() && needs.gerbang.outputs.lanjut != '0' && needs.gerbang.outputs.build_manager != '0' && needs.build-manager.result == 'success' && needs.build-ksud.result == 'success' }}
+    if: ${{ !cancelled() && needs.gerbang.result == 'success' && needs.gerbang.outputs.lanjut == '1' && needs.gerbang.outputs.build_manager == '1' && needs.build-manager.result == 'success' && needs.build-ksud.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -2920,9 +3087,10 @@ jobs:
           VERIFY_V2_PY
 
           BADGING=$("$AAPT2" dump badging "$APK")
-          PKG=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)
-          VER_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)
-          VER_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)
+          PKG_LINE=$(printf '%s\n' "$BADGING" | awk '/^package: /{print; exit}')
+          PKG=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .*name='\([^']*\)'.*/\1/p")
+          VER_CODE=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p")
+          VER_NAME=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")
           KPKG=$(sed -n 's/^KSU_PACKAGE_NAME := //p' kernel/Makefile | head -n 1)
           KVER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
           MIN_KVER=$(grep -oE 'MINIMAL_SUPPORTED_KERNEL = [0-9]+' manager/app/src/main/java/me/weishu/kernelsu/Natives.kt | awk '{print $3}')
@@ -3024,10 +3192,17 @@ jobs:
             gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "ringkasan-log.txt" --dir release-assets --clobber || true
             ZIP=$(basename "$(find release-assets -maxdepth 1 -type f -name 'rosemary-*.zip' | head -n 1)")
             test -s "release-assets/${ZIP}"
-            tr -d '\r' < pins.env | grep -E '^[A-Z0-9_]+=[0-9a-f]{40}$' > /tmp/pins.export
+            if gh api "repos/${GH_REPO}/contents/pins.env?ref=${PREV_TAG}" --jq .content 2>/dev/null | base64 -d 2>/dev/null | tr -d '\r' | grep -E '^[A-Z0-9_]+=[0-9a-f]{40}$' > /tmp/pins.export && [ -s /tmp/pins.export ]; then
+              true
+            else
+              tr -d '\r' < pins.env | grep -E '^[A-Z0-9_]+=[0-9a-f]{40}$' > /tmp/pins.export
+            fi
+            PREV_SHA=$(gh api "repos/${GH_REPO}/commits/${PREV_TAG}" --jq .sha 2>/dev/null || true)
             KERNEL_SHA=$(grep '^KERNEL_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
-            KSU_SHA="${GITHUB_SHA:0:9}"
-            KSU_VER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
+            KSU_SHA="${PREV_SHA:0:9}"
+            [ -n "$KSU_SHA" ] || KSU_SHA="${GITHUB_SHA:0:9}"
+            KSU_VER=$(gh api "repos/${GH_REPO}/contents/kernel/Makefile?ref=${PREV_TAG}" --jq .content 2>/dev/null | base64 -d 2>/dev/null | grep -oE 'DKSU_VERSION=[0-9]+' | head -n 1 | cut -d= -f2 || true)
+            [ -n "$KSU_VER" ] || KSU_VER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
             SUSFS_SHA=$(grep '^SUSFS_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
             SUSFS_VER="v2.4.0"
             NAJIP_SHA=$(grep '^NAJIP_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
@@ -3062,18 +3237,24 @@ jobs:
               if pos < 20: break
               if struct.unpack_from("<H", data, pos)[0] == i and struct.unpack_from("<I", data, pos - 20)[0] == 0x06054B50:
                   eocd = pos - 20; break
-          assert eocd is not None
+          assert eocd is not None, "EOCD tidak ditemukan"
+          if eocd >= 20:
+              assert struct.unpack_from("<I", data, eocd - 20)[0] != 0x07064B50, "ZIP64 ditolak apk_sign.c"
           cd_size, cd_offset = struct.unpack_from("<II", data, eocd + 12)
+          assert cd_offset + cd_size == eocd and cd_offset >= 0x20, "Central directory tidak valid"
           pairs_end = cd_offset - 0x18
           blk_size = struct.unpack_from("<Q", data, pairs_end)[0]
-          assert data[pairs_end + 8 : pairs_end + 24] == b"APK Sig Block 42"
-          pos = cd_offset - blk_size
-          ok = False
+          assert data[pairs_end + 8 : pairs_end + 24] == b"APK Sig Block 42", "Magic bukan APK Sig Block 42"
+          head_off = cd_offset - blk_size - 8
+          assert struct.unpack_from("<Q", data, head_off)[0] == blk_size, "Header != footer"
+          pos = head_off + 8
+          v2_blocks = 0; ok = False
           while pos < pairs_end:
               pair_len = struct.unpack_from("<Q", data, pos)[0]; pos += 8
               pair_end = pos + pair_len
               blk_id = struct.unpack_from("<I", data, pos)[0]; pos += 4
               if blk_id == 0x7109871A:
+                  v2_blocks += 1
                   for _ in range(4): ln = struct.unpack_from("<I", data, pos)[0]; pos += 4
                   pos += ln + 4
                   cert_len = struct.unpack_from("<I", data, pos)[0]; pos += 4
@@ -3081,11 +3262,16 @@ jobs:
                   assert cert_len == 0x363
                   assert hashlib.sha256(cert).hexdigest() == "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
                   ok = True
+              elif blk_id != 0x42726577:
+                  raise AssertionError(f"Unexpected signature block id: {hex(blk_id)}")
               pos = pair_end
-          assert ok, "APK warisan gagal verifikasi v2 0x363"
+          assert v2_blocks == 1 and ok, "APK warisan gagal verifikasi v2 0x363"
           with zipfile.ZipFile(apk, "r") as zf:
-              arches = sorted({n.split("/")[1] for n in zf.namelist() if n.startswith("lib/") and len(n.split("/")) >= 3})
-          assert arches == ["arm64-v8a"]
+              libs = sorted(n for n in zf.namelist() if n.startswith("lib/"))
+          arches = sorted({n.split("/")[1] for n in libs if len(n.split("/")) >= 3})
+          assert arches == ["arm64-v8a"], f"ABI harus arm64-v8a saja, aktual: {arches}"
+          for req in ("lib/arm64-v8a/libksud.so", "lib/arm64-v8a/libkernelsu.so", "lib/arm64-v8a/libadbroot.so"):
+              assert req in libs, f"Hilang dari APK warisan: {req}"
           print(f"OK: APK warisan terverifikasi ulang ({apk})")
           REVERIFY_APK_PY
             KUAPI=$(grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' kernel/include/uapi/supercall.h | awk '{print $2}')
@@ -3225,11 +3411,6 @@ jobs:
             if [ -z "$SHA" ]; then
               echo "::warning::$VAR tidak terbaca dari pins.env"; gagal=1; continue
             fi
-            if printf '%s\n' "$SUDAH" | grep -qxF "${REPO}@${SHA}"; then
-              printf '| %s | `%s` | - | sama dengan pin di atas |\n' "$VAR" "${SHA:0:9}" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
-            SUDAH="${SUDAH}${REPO}@${SHA}"$'\n'
             ASET="${NAMA}-${SHA:0:12}.tar.gz"
             if printf '%s\n' "$ADA" | grep -qxF "$ASET"; then
               printf '| %s | `%s` | `%s` | sudah ada |\n' "$VAR" "${SHA:0:9}" "$ASET" >> "$GITHUB_STEP_SUMMARY"
@@ -3238,7 +3419,7 @@ jobs:
             F="/tmp/arsip/$ASET"
             if curl -fsSL --retry 3 -o "$F" "https://codeload.github.com/${REPO}/tar.gz/${SHA}" && \
                tar -tzf "$F" >/dev/null 2>&1 && \
-               gh release upload "$REL" "$F"; then
+               gh release upload "$REL" "$F" --clobber; then
               printf '| %s | `%s` | `%s` | **diunggah** (%s byte) |\n' "$VAR" "${SHA:0:9}" "$ASET" "$(stat -c %s "$F")" >> "$GITHUB_STEP_SUMMARY"
             else
               echo "::warning::$VAR ${SHA:0:9} dari $REPO gagal diarsip"
