@@ -3087,10 +3087,10 @@ jobs:
           VERIFY_V2_PY
 
           BADGING=$("$AAPT2" dump badging "$APK")
-          PKG_LINE=$(printf '%s\n' "$BADGING" | awk '/^package: /{print; exit}')
-          PKG=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .*name='\([^']*\)'.*/\1/p")
-          VER_CODE=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p")
-          VER_NAME=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")
+          PKG_LINE=$(printf '%s\n' "$BADGING" | awk '/^package: / && !p {print; p=1}')
+          PKG=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          VER_CODE=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .* versionCode='\([^']*\)'.*/\1/p")
+          VER_NAME=$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: .* versionName='\([^']*\)'.*/\1/p")
           KPKG=$(sed -n 's/^KSU_PACKAGE_NAME := //p' kernel/Makefile | head -n 1)
           KVER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
           MIN_KVER=$(grep -oE 'MINIMAL_SUPPORTED_KERNEL = [0-9]+' manager/app/src/main/java/me/weishu/kernelsu/Natives.kt | awk '{print $3}')
