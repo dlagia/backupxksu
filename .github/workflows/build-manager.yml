@@ -161,7 +161,7 @@ jobs:
           printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
           printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): false"
           EXPECTED_HASH="4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
-          printf '%s\n' "$VERIFY_OUT" | grep -q "Signer #1 certificate SHA-256 digest: ${EXPECTED_HASH}"
+          printf '%s\n' "$VERIFY_OUT" | grep -qE "(Signer #1|V2 Signer:) certificate SHA-256 digest: ${EXPECTED_HASH}"
 
           # 2. Verifikasi parser biner APK Sig Block 42 identik dengan kernel/manager/apk_sign.c
           python3 - "$APK" "$EXPECTED_HASH" <<'VERIFY_V2_PY'
