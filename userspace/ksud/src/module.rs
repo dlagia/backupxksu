@@ -698,9 +698,13 @@ fn install_module_to_system(zip: &str) -> Result<String> {
     let zip_path = Path::new(zip).canonicalize()?;
     {
         let mut archive = zip::ZipArchive::new(File::open(&zip_path)?)?;
+        let entry_name = if archive.index_for_name("module.prop").is_some() {
+            "module.prop"
+        } else {
+            "./module.prop"
+        };
         let entry = archive
-            .by_name("module.prop")
-            .or_else(|_| archive.by_name("./module.prop"))
+            .by_name(entry_name)
             .context("module.prop not found in zip")?;
         entry.take(1024 * 1024).read_to_end(&mut buffer)?;
     }
