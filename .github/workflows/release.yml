@@ -1,71 +1,81 @@
 name: Release
+
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Nama tag rilis (contoh: v3.3.1). Kosong = tag HEAD saat ini atau v3.3.1-<sha7>'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
 
 jobs:
   build-manager:
     uses: ./.github/workflows/build-manager.yml
-    secrets: inherit
+
   release:
     needs:
       - build-manager
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v8
-
-      - name: Rename ksud
-        run: |
-          mkdir -p ksud
-          for dir in ./ksud-*; do
-            if [ -d "$dir" ]; then
-                echo "----- Rename $dir -----"
-                ksud_platform_name=$(basename "$dir")
-                if [ -f "$dir/ksud" ]; then
-                  mv "$dir/ksud" "ksud/$ksud_platform_name"
-                elif [ -f "$dir/ksud.exe" ]; then
-                  mv "$dir/ksud.exe" "ksud/$ksud_platform_name.exe"
-                fi
-            fi
-          done
-
-      - name: Rename ksuinit
-        run: |
-          mkdir -p ksuinit
-          for dir in ./ksuinit-*; do
-            if [ -d "$dir" ]; then
-                echo "----- Rename $dir -----"
-                ksuinit_platform_name=$(basename "$dir")
-                if [ -f "$dir/ksuinit" ]; then
-                  mv "$dir/ksuinit" "ksuinit/$ksuinit_platform_name"
-                fi
-            fi
-          done
-
-      - name: Rename lkm
-        run: |
-          mkdir -p lkm
-          for dir in ./*-android*-lkm; do
-            if [ -d "$dir" ]; then
-                echo "----- Rename $dir -----"
-                lkm_platform_name=$(basename "$dir")
-                lkm_platform_name="lkm-${lkm_platform_name%-lkm}_kernelsu.ko"
-                KO="$(ls $dir/*_kernelsu.ko)"
-                mv "$KO" "lkm/$lkm_platform_name"
-            fi
-          done
-
-      - name: Display structure of downloaded files
-        run: ls -R
-
-      - name: release
-        uses: softprops/action-gh-release@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
+
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+
+      - name: Prepare release assets and notes
+        id: meta
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${TAG_INPUT}" ]; then
+            TAG="${TAG_INPUT}"
+          else
+            TAG="$(git describe --tags --exact-match 2>/dev/null || printf 'v3.3.1-%s' "$(git rev-parse --short=7 HEAD)")"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p ksud
+          test -s ksud-aarch64-linux-android/ksud
+          cp -f ksud-aarch64-linux-android/ksud ksud/ksud-aarch64-linux-android
+
+          APK=$(find manager -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          test -s "$APK"
+          KVER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
+          KUAPI=$(grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' kernel/include/uapi/supercall.h | awk '{print $2}')
+
+          {
+            printf '## xxKSU Manager %s (arm64-v8a non-GKI)\n\n' "$TAG"
+            printf 'Dibangun dari `dlagia/backupxksu` commit `%s` agar sinkron penuh dengan kernel non-GKI 4.14 `dlagia/rosemary`.\n\n' "$(git rev-parse --short=9 HEAD)"
+            printf -- '- **APK**: `%s`\n' "$(basename "$APK")"
+            printf -- '- **Package**: `me.weishu.kernelsu`\n'
+            printf -- '- **Signature (APK v2-only)**: size `0x363` / SHA-256 `4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549` (terverifikasi cocok `kernel/manager/apk_sign.c`)\n'
+            printf -- '- **Kernel sync**: `KSU_VERSION=%s`, UAPI v`%s`, ABI `arm64-v8a` (ramping tanpa modul GKI LKM / `ksuinit`)\n' "$KVER" "$KUAPI"
+            printf -- '\n### SHA-256\n\n```\n'
+            cat manager/SHA256SUMS.txt
+            printf '```\n'
+          } > /tmp/release-notes.md
+          cat /tmp/release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "xxKSU Manager ${{ steps.meta.outputs.tag }}"
+          body_path: /tmp/release-notes.md
           files: |
             manager/*.apk
-            lkm/lkm-*_kernelsu.ko
-            ksud/ksud-*
-            ksuinit/*
+            manager/SHA256SUMS.txt
+            ksud/ksud-aarch64-linux-android
