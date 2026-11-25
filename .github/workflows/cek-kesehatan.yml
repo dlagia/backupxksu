@@ -203,6 +203,12 @@ jobs:
           ):
               if pat not in open(fchk, encoding="utf-8").read():
                   sync_errs.append(f"{fchk} belum memakai --match v*")
+          mod_rs = open("userspace/ksud/src/module.rs", encoding="utf-8").read()
+          cfg_rs = open("userspace/ksud/src/module_config.rs", encoding="utf-8").read()
+          if not re.search(r"pub fn disable_module\([^)]*\)[^{]*\{\s*validate_module_id\(id\)\?;", mod_rs):
+              sync_errs.append("ksud module.rs: disable_module belum memvalidasi module_id (#4020)")
+          if not re.search(r"pub fn clear_config\([^)]*\)[^{]*\{\s*crate::module::validate_module_id\(module_id\)\?;", cfg_rs):
+              sync_errs.append("ksud module_config.rs: clear_config belum memvalidasi module_id (#4020)")
           rec(
               "3. Sinkronisasi Kernel/Manager/Keystore",
               len(sync_errs) == 0,

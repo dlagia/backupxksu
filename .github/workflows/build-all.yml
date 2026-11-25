@@ -3434,7 +3434,6 @@ jobs:
           ADA=$(gh release view "$REL" --json assets --jq '.assets[].name' 2>/dev/null || true)
           mkdir -p /tmp/arsip
           gagal=0
-          SUDAH=''
           printf '## Arsip source eksternal\n\n| pin | SHA | aset | hasil |\n|---|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
           while IFS=';' read -r VAR REPO NAMA; do
             SHA=$(tr -d '\r' < pins.env | grep -E "^${VAR}=[0-9a-f]{40}$" | cut -d= -f2 | head -n1)

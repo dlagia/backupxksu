@@ -410,7 +410,9 @@ static int persistent_allow_list_pre(void *data)
 
 void ksu_persistent_allow_list()
 {
-	kthread_run(persistent_allow_list_pre, NULL, "allowlist");
+	struct task_struct *t = kthread_run(persistent_allow_list_pre, NULL, "allowlist");
+	if (IS_ERR(t))
+		pr_err("save_allow_list: kthread_run failed: %ld\n", PTR_ERR(t));
 }
 
 static void migrate_profile(u32 version, struct app_profile *profile)
@@ -479,7 +481,7 @@ void ksu_load_allow_list()
 	app_profile_size = version < KSU_APP_PROFILE_VER ? kAppProfileSizePreV4 : sizeof(struct app_profile);
 
 	while (true) {
-		struct app_profile profile;
+		struct app_profile profile = { 0 };
 
 		ret = kernel_read(fp, &profile, app_profile_size, &off);
 
@@ -491,7 +493,8 @@ void ksu_load_allow_list()
 
 		migrate_profile(version, &profile);
 
-		pr_info("load_allow_uid, name: %s, uid: %d, allow: %d\n", profile.key, profile.curr_uid, profile.allow_su);
+		pr_info("load_allow_uid, name: %.*s, uid: %d, allow: %d\n", (int)sizeof(profile.key) - 1, profile.key,
+				profile.curr_uid, profile.allow_su);
 		ksu_set_app_profile(&profile);
 	}
 	filp_close(fp, 0);

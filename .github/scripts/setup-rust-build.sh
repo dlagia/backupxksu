@@ -10,8 +10,8 @@ if [ "$NDK_TRIPLE" = "armv7-linux-androideabi" ]; then
 fi
 
 CLANG_PATH="$LLVM_BIN/${NDK_TRIPLE}${ANDROID_SDK_LEVEL}-clang"
-UTRIPLE="$(echo $TRIPLE | sed 's/-/_/g')"
-UUTRIPLE="$(echo $UTRIPLE | tr a-z A-Z)"
+UTRIPLE="${TRIPLE//-/_}"
+UUTRIPLE="${UTRIPLE^^}"
 
 export CC_$UTRIPLE="$CLANG_PATH"
 export CXX_$UTRIPLE="${CLANG_PATH}++"
