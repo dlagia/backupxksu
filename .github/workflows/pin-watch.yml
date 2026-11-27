@@ -137,11 +137,39 @@ jobs:
 
             echo 1 > /tmp/ada_drift
 
+            # Periksa kunci permanen '# TAHAN <NAMA> SELALU' SEBELUM API compare
+            # agar pin yang sengaja dikunci permanen tidak salah vonis TAK BISA DIBANDINGKAN
+            # saat hulu melakukan force-push/rewrite riwayat.
+            baris_selalu=$(tr -d '\r' < "$WF" | grep -E "^# TAHAN ${pola_nama} SELALU([[:space:]].*)?$" | head -n 1 || true)
+            if [ -n "$baris_selalu" ]; then
+              sha_tahan=$(printf '%s' "$baris_selalu" | awk '{print $4}')
+              if [ "$sha_tahan" = "SELALU" ]; then
+                printf '| %s | `%s` | `%s` | dikunci permanen | **DITAHAN PERMANEN** - dikunci di `%s` (`# TAHAN %s SELALU`) |\n' \
+                  "$nama" "${pin:0:9}" "${head:0:9}" "${pin:0:9}" "${pola_nama}" >> "$TABEL"
+                {
+                  printf '\n### %s (`%s`)\n\n' "$nama" "$repo"
+                  printf -- '- dipin permanen: `%s` (HEAD hulu: `%s`)\n' "${pin:0:9}" "${head:0:9}"
+                  printf -- '- **baris penahanan permanen** (ada di `%s`):\n' "$WF"
+                  printf -- '  ```\n  %s\n  ```\n' "$baris_selalu"
+                } >> "$RINCI"
+                echo 1 > /tmp/perlu_audit
+                continue
+              fi
+            fi
+
             cmp_json=$(gh api "repos/$repo/compare/$pin...$ref" 2>/dev/null || true)
             status=$(echo "$cmp_json" | jq -r '.status // empty' 2>/dev/null || true)
             case "$status" in
               ahead|behind|identical|diverged) ;;
-              *) status="" ;;
+              *)
+                sleep 5
+                cmp_json=$(gh api "repos/$repo/compare/$pin...$ref" 2>/dev/null || true)
+                status=$(echo "$cmp_json" | jq -r '.status // empty' 2>/dev/null || true)
+                case "$status" in
+                  ahead|behind|identical|diverged) ;;
+                  *) status="" ;;
+                esac
+                ;;
             esac
             if [ -z "$status" ]; then
               printf '| %s | `%s` | `%s` | **TAK BISA DIBANDINGKAN** | pin dihapus total, atau API tersendat |\n' \
@@ -362,6 +390,11 @@ jobs:
             elif [ "$aver" != "$tag" ]; then
               printf '| %s | `%s` %s | `%s` %s | SHA benar, **komentar versi basi** |\n' "$arepo" "${apin:0:9}" "${aver:-kosong}" "${tsha:0:9}" "$tag" >> "$TABEL"
               echo 1 > /tmp/aksi_drift
+              {
+                printf '\n### Aksi %s\n\n' "$arepo"
+                printf -- '- SHA `%s` sudah cocok dengan rilis terbaru `%s`, tetapi komentar versi masih `%s`.\n' "$apin" "$tag" "${aver:-kosong}"
+                printf -- '- perbarui komentar menjadi `uses: %s@%s # %s` di `.github/workflows/*.yml`.\n' "$arepo" "$apin" "$tag"
+              } >> "$RINCI"
             else
               printf '| %s | `%s` %s | `%s` %s | di rilis terbaru |\n' "$arepo" "${apin:0:9}" "$aver" "${tsha:0:9}" "$tag" >> "$TABEL"
             fi

@@ -4,7 +4,7 @@ Repositori mandiri terpadu untuk membangun **Kernel Xiaomi Rosemary** (Redmi Not
 
 ## Fitur Utama
 
-- **xxKSU murni** (cabang `final`, berbasis `backslashxx/KernelSU` `9a02a5c1e` dan tersinkronisasi 0 commits behind `tiann/KernelSU:main` `#4020`): mode `CONFIG_KSU_TAMPER_SYSCALL_TABLE=y` + `CONFIG_KSU_LSM_SECURITY_HOOKS=y`, tanpa hook manual dan tanpa BakaSU.
+- **xxKSU murni** (cabang `final`, berbasis `backslashxx/KernelSU` `9a02a5c1e` dan tersinkronisasi 0 commits behind `tiann/KernelSU:main` `eeb3bbf8`): mode `CONFIG_KSU_TAMPER_SYSCALL_TABLE=y` + `CONFIG_KSU_LSM_SECURITY_HOOKS=y`, tanpa hook manual dan tanpa BakaSU.
 - **SUSFS v2.4.0 ala Najip**: patch kernel 4.14 `JackA1ltman/NonGKI_Kernel_Build_2nd` + glue parent-kernel + 6 hook lifecycle `0002-susfs-lifecycle-calls.patch` + perbaikan `TIF_PROC_UMOUNTED` untuk setup NoMount.
 - **Penyaringan tipe SELinux native**: menandai tipe baru dari `add_type()` lewat `type_datum.ksu_hidden` dan menyaringnya langsung di `security/selinux/ss/services.c:string_to_context_struct()` — bebas deteksi timing A-B Duck Detector (`/sys/fs/selinux/context` & `/proc/self/attr/current`) dan melewati race boot `ksu_vfs_read_hook`.
 - **NoMount (`CONFIG_NOMOUNT=y`)**: driver PR #131 (`lookup_one_len_unlocked`) + CLI statis `nm`.

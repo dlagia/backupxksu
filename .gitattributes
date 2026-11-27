@@ -1,1 +1,11 @@
 *.bat eol=crlf
+pins.env text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+gradlew text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.rs text eol=lf
+*.kt text eol=lf

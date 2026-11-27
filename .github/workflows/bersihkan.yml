@@ -50,7 +50,7 @@ jobs:
           set -euo pipefail
           TITIK=$(gh api "repos/${GH_REPO}/git/matching-refs/tags/titik-" --jq '.[].ref' |
                     sed 's#^refs/tags/titik-##')
-          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[].tag_name' |
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
             grep -xE 'build-[0-9]{8}-[0-9]{6}' | LC_ALL=C sort -r > /tmp/rilis || true
 
           LATEST=$(gh api "repos/${GH_REPO}/releases/latest" --jq .tag_name 2>/dev/null || true)
@@ -66,19 +66,22 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           while IFS= read -r TAG; do
             [ -n "$TAG" ] || continue
-            n=$((n + 1)); STAMP="${TAG#build-}"
+            STAMP="${TAG#build-}"
             if printf '%s\n' "$TITIK" | grep -qxF "$STAMP"; then
               alasan="simpan: titik terbukti boot"
-            elif [ -z "$LATEST" ]; then
-              alasan="simpan: rilis Latest tak terbaca"
-            elif [ "$TAG" = "$LATEST" ]; then
-              alasan="simpan: rilis Latest"
-            elif [ "$n" -le "$SIMPAN" ]; then
-              alasan="simpan: ${SIMPAN} terbaru"
-            elif [ "${STAMP//-/}" -gt "$BATAS" ]; then
-              alasan="simpan: umur < ${UMUR} hari"
             else
-              alasan="HAPUS"
+              n=$((n + 1))
+              if [ -z "$LATEST" ]; then
+                alasan="simpan: rilis Latest tak terbaca"
+              elif [ "$TAG" = "$LATEST" ]; then
+                alasan="simpan: rilis Latest"
+              elif [ "$n" -le "$SIMPAN" ]; then
+                alasan="simpan: ${SIMPAN} terbaru"
+              elif [ "${STAMP//-/}" -gt "$BATAS" ]; then
+                alasan="simpan: umur < ${UMUR} hari"
+              else
+                alasan="HAPUS"
+              fi
             fi
             if [ "$alasan" = HAPUS ]; then
               hapus=$((hapus + 1))
@@ -110,7 +113,9 @@ jobs:
               printf 'Cache disimpan: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
-            if [ "$COBA" = true ] || gh cache delete "$ID"; then
+            if [ "$COBA" = true ]; then
+              printf 'Cache akan dihapus: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
+            elif gh cache delete "$ID"; then
               printf 'Cache dihapus: `%s` (`%s`)\n' "$KEY" "$REF" >> "$GITHUB_STEP_SUMMARY"
             else
               echo "::warning::gagal hapus cache $ID ($KEY)"

@@ -210,8 +210,14 @@ jobs:
           # tanpa .zip atau tanpa .apk+ksud, dan paksa build kedua sisi bila UAPI/package berubah.
           if [ "$lanjut" = "1" ]; then
             ambil_teks() {
-              gh api "repos/${GITHUB_REPOSITORY}/contents/$1?ref=$2" --jq .content 2>/dev/null |
-                base64 -d 2>/dev/null | tr -d '\r' || true
+              local out=""
+              for _coba in 1 2; do
+                out=$(gh api "repos/${GITHUB_REPOSITORY}/contents/$1?ref=$2" --jq .content 2>/dev/null |
+                  base64 -d 2>/dev/null | tr -d '\r' || true)
+                [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+                [ "$_coba" = 1 ] && sleep 5
+              done
+              true
             }
             CUR_KUAPI=$(ambil_teks "kernel/include/uapi/supercall.h" "$GITHUB_SHA" | grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' | awk '{print $2}' | head -n1 || true)
             CUR_MUAPI=$(ambil_teks "uapi/supercall.h" "$GITHUB_SHA" | grep -oE 'KERNEL_SU_UAPI_VERSION = [0-9]+' | awk '{print $3}' | head -n1 || true)
@@ -486,6 +492,7 @@ jobs:
               sys.exit(f"ERROR: 0002 Najip: {total} rujukan xxksu_parent_ (harus 7)")
 
           # Perbaikan TIF_PROC_UMOUNTED untuk setup NoMount tanpa metamodule overlayfs
+          # (ditempatkan SETELAH set_thread_flag(TIF_KSU_UNMOUNTABLE) agar fitur lain tidak terlewat)
           p = K + "feature/kernel_umount.c"
           s = open(p, encoding='utf-8').read()
           old1 = ("\tif (!ksu_kernel_umount_enabled)\n\t\treturn 0;\n\n"
@@ -494,8 +501,7 @@ jobs:
           new1 = ("#ifdef CONFIG_KSU_SUSFS\n"
                   "\tbool do_kernel_umount = ksu_kernel_umount_enabled && ksu_module_mounted;\n"
                   "#else\n" + old1 + "#endif\n")
-          old2 = ('\t\tpr_info("handle umount ignore non zygote child: %d\\n", current->pid);\n'
-                  "\t\treturn 0;\n\t}\n")
+          old2 = "\tset_thread_flag(TIF_KSU_UNMOUNTABLE);\n"
           new2 = old2 + ifd("\tif (!do_kernel_umount) {\n"
                             "\t\txxksu_parent_finish_umount();\n"
                             "\t\treturn 0;\n\t}\n")
@@ -506,7 +512,25 @@ jobs:
           if s.count("xxksu_parent_finish_umount();") != 2 or s.count("do_kernel_umount") != 2:
               sys.exit("ERROR: perbaikan TIF_PROC_UMOUNTED kernel_umount.c tidak lengkap")
           open(p, 'w', encoding='utf-8').write(s)
-          print("OK: 0002 Najip terverifikasi (7 rujukan di 6 berkas) + perbaikan TIF_PROC_UMOUNTED")
+
+          # Pastikan jalur first_run (boot awal) di throne_tracker.c juga memanggil
+          # xxksu_parent_packages_changed() selain jalur throne_tracker_thread (pasca-boot)
+          pt = K + "manager/throne_tracker.c"
+          st = open(pt, encoding='utf-8').read()
+          tt_old = ("\t\tmutex_lock(&throne_tracker_mutex);\n"
+                    "\t\tthrone_tracker_fn(prune_only);\n"
+                    "\t\tmutex_unlock(&throne_tracker_mutex);\n")
+          tt_new = ("\t\tmutex_lock(&throne_tracker_mutex);\n"
+                    "\t\tthrone_tracker_fn(prune_only);\n"
+                    + ifd("\t\txxksu_parent_packages_changed();\n")
+                    + "\t\tmutex_unlock(&throne_tracker_mutex);\n")
+          if st.count(tt_old) != 1:
+              sys.exit(f"ERROR: throne_tracker.c first_run anchor ketemu {st.count(tt_old)}x (harus 1)")
+          st = st.replace(tt_old, tt_new, 1)
+          if st.count("xxksu_parent_packages_changed();") != 2:
+              sys.exit("ERROR: throne_tracker.c harus memanggil xxksu_parent_packages_changed() di 2 jalur (boot + pasca-boot)")
+          open(pt, 'w', encoding='utf-8').write(st)
+          print("OK: 0002 Najip terverifikasi (7 rujukan + 1 first_run = 8 di 6 berkas) + perbaikan TIF_PROC_UMOUNTED")
           NAJIP_0002_CEK_PY
 
           N_LIFE=$(git -C KernelSU diff --name-only | wc -l)
@@ -1041,6 +1065,10 @@ jobs:
               err.append("fs/susfs.c masih ada kfree_rcu(old_bitmap, rcu) tanpa if (old_bitmap)")
           if ".free_mark = m_free," not in su:
               err.append("fs/susfs.c fsnotify_ops belum punya .free_mark = m_free")
+          if "fsnotify_put_mark(m);\n\t*out = NULL;\n" not in su:
+              err.append("fs/susfs.c belum melepas creation ref fsnotify_put_mark(m)")
+          if "fsnotify_destroy_group(grp);" not in su:
+              err.append("fs/susfs.c belum membebaskan fsnotify_group saat watch_one_dir gagal")
           fd = rd('fs/proc/fd.c')
           if fd.count('{') != fd.count('}'): err.append("fs/proc/fd.c brace tidak seimbang")
           if DPATH_FD_OLD in fd: err.append("fs/proc/fd.c masih pakai if (!dpath)")
@@ -1055,6 +1083,7 @@ jobs:
           if ns.count('spin_lock(&mnt_id_lock);') != ns.count('spin_unlock(&mnt_id_lock);'): err.append("fs/namespace.c lock tak seimbang")
           avc = rd('security/selinux/avc.c')
           if 'susfs_ksu_sid && tsid == susfs_ksu_sid' not in avc: err.append("security/selinux/avc.c tanpa guard susfs_ksu_sid != 0")
+          if 'kfree(scontext);' not in avc: err.append("security/selinux/avc.c belum memanggil kfree(scontext)")
           for _p, _t in (('fs/super.c', sp), ('fs/namespace.c', ns), ('security/selinux/avc.c', avc), ('fs/notify/fdinfo.c', fdi)):
               if _t.count('{') != _t.count('}'): err.append(f"{_p} brace tidak seimbang")
           if err:
@@ -1181,13 +1210,13 @@ jobs:
 
           	if (!security_secctx_to_secid("u:r:ksu:s0",
           				      sizeof("u:r:ksu:s0") - 1, &sid))
-          		susfs_ksu_sid = sid;
+          		WRITE_ONCE(susfs_ksu_sid, sid);
 
           	sid = 0;
           	if (!security_secctx_to_secid("u:r:priv_app:s0:c512,c768",
           				      sizeof("u:r:priv_app:s0:c512,c768") - 1,
           				      &sid))
-          		susfs_priv_app_sid = sid;
+          		WRITE_ONCE(susfs_priv_app_sid, sid);
           }
 
           int susfs_ksu_handle_cmd(unsigned int cmd, void __user **arg)
@@ -1249,7 +1278,7 @@ jobs:
           		break;
           #endif
           	case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
-          		if (!susfs_ksu_sid)
+          		if (!READ_ONCE(susfs_ksu_sid) || !READ_ONCE(susfs_priv_app_sid))
           			susfs_cache_selinux_sids();
           		susfs_set_avc_log_spoofing(arg);
           		break;
@@ -1293,7 +1322,6 @@ jobs:
           #include <linux/xxksu_parent_bridge.h>
 
           extern struct work_struct susfs_extra_works;
-          extern void susfs_cache_selinux_sids(void);
 
           bool xxksu_selinux_hide_enabled __read_mostly = true;
 
@@ -1452,6 +1480,7 @@ jobs:
               "#include <net/netlabel.h>\n"
               "#ifdef CONFIG_KSU_SUSFS\n"
               "#include <linux/cred.h>\n"
+              "#include <linux/preempt.h>\n"
               "#include <linux/thread_info.h>\n"
               "#include <linux/uidgid.h>\n"
               "#include <linux/xxksu_parent_bridge.h>\n"
@@ -1516,6 +1545,8 @@ jobs:
               "\t\t\t\t      &context, def_sid);\n",
               "#ifdef CONFIG_KSU_SUSFS\n"
               "\thide_ksu_types = !force &&\n"
+              "\t\t\t def_sid == SECSID_NULL &&\n"
+              "\t\t\t in_task() &&\n"
               "\t\t\t READ_ONCE(xxksu_selinux_hide_enabled) &&\n"
               "\t\t\t from_kuid(&init_user_ns, current_uid()) >= 10000U &&\n"
               "\t\t\t test_thread_flag(TIF_SECCOMP);\n"
@@ -1557,6 +1588,17 @@ jobs:
               "\ttype->ksu_hidden = !attr;\n"
               "#endif\n",
               "sepolicy.c -> tandai tipe baru add_type() sebagai ksu_hidden",
+          )
+
+          patch_exact(
+              "KernelSU/kernel/feature/selinux_hide.h",
+              "\tif (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR || cmd == KSU_SEPOLICY_CMD_TYPE_STATE || cmd == KSU_SEPOLICY_CMD_ATTR) {\n",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tif (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR || cmd == KSU_SEPOLICY_CMD_TYPE_STATE || cmd == KSU_SEPOLICY_CMD_ATTR)\n"
+              "\t\treturn;\n"
+              "#endif\n"
+              "\tif (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR || cmd == KSU_SEPOLICY_CMD_TYPE_STATE || cmd == KSU_SEPOLICY_CMD_ATTR) {\n",
+              "selinux_hide.h -> lewati alokasi ksu_hide_type_list saat filter native aktif",
           )
 
           patch_exact(
@@ -1904,15 +1946,15 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf NoMount fs/nomount
+          NM_OK=0
           if git clone -q https://github.com/maxsteeel/nomount NoMount && \
              git -C NoMount fetch -q origin "$NOMOUNT_PIN" && \
-             curl -fLSs "https://raw.githubusercontent.com/maxsteeel/nomount/${NOMOUNT_LOADER_PIN}/kernel/setup.sh" | bash -s "$NOMOUNT_PIN"; then
-            test "$(git -C NoMount rev-parse HEAD)" = "$NOMOUNT_PIN" || {
-              echo "ERROR: NoMount tidak di commit pin ($NOMOUNT_PIN), aktual: $(git -C NoMount rev-parse HEAD)"
-              exit 1
-            }
-          else
-            echo "[!] Upstream NoMount gagal - fallback ke arsip-sumber (nomount-${NOMOUNT_PIN:0:12}.tar.gz)"
+             curl -fLSs --retry 3 "https://raw.githubusercontent.com/maxsteeel/nomount/${NOMOUNT_LOADER_PIN}/kernel/setup.sh" | bash -s "$NOMOUNT_PIN" && \
+             test "$(git -C NoMount rev-parse HEAD)" = "$NOMOUNT_PIN"; then
+            NM_OK=1
+          fi
+          if [ "$NM_OK" != "1" ]; then
+            echo "[!] Upstream NoMount gagal atau SHA tidak cocok - fallback ke arsip-sumber (nomount-${NOMOUNT_PIN:0:12}.tar.gz)"
             rm -rf NoMount fs/nomount
             gh release download arsip-sumber --repo "$GH_REPO" \
               --pattern "nomount-${NOMOUNT_PIN:0:12}.tar.gz" --dir /tmp --clobber
@@ -2903,8 +2945,6 @@ jobs:
     uses: ./.github/workflows/ksud.yml
     with:
       target: aarch64-linux-android
-      pack_lkm: false
-      pack_ksuinit: false
 
   build-manager:
     needs: gerbang
@@ -3021,6 +3061,7 @@ jobs:
       - name: Verifikasi signature v2-only, ABI, nama berkas Downloader.kt & sinkronisasi kernel
         run: |
           set -euo pipefail
+          shopt -s nullglob
           APKS=(dist/*.apk)
           test "${#APKS[@]}" = "1" || { echo "ERROR: diharapkan 1 APK di dist/, ketemu ${#APKS[@]}"; exit 1; }
           APK="${APKS[0]}"
@@ -3212,8 +3253,9 @@ jobs:
             test -n "$PREV_TAG" || { echo "ERROR: PREV_TAG kosong saat mewariskan kernel"; exit 1; }
             gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "rosemary-*.zip" --dir release-assets --clobber
             gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "ringkasan-log.txt" --dir release-assets --clobber || true
-            ZIP=$(basename "$(find release-assets -maxdepth 1 -type f -name 'rosemary-*.zip' | head -n 1)")
-            test -s "release-assets/${ZIP}"
+            ZIP_PATH=$(find release-assets -maxdepth 1 -type f -name 'rosemary-*.zip' | head -n 1 || true)
+            test -n "$ZIP_PATH" && test -f "$ZIP_PATH" && test -s "$ZIP_PATH"
+            ZIP=$(basename "$ZIP_PATH")
             if gh api "repos/${GH_REPO}/contents/pins.env?ref=${PREV_TAG}" --jq .content 2>/dev/null | base64 -d 2>/dev/null | tr -d '\r' | grep -E '^[A-Z0-9_]+=[0-9a-f]{40}$' > /tmp/pins.export && [ -s /tmp/pins.export ]; then
               true
             else
@@ -3226,7 +3268,8 @@ jobs:
             KSU_VER=$(gh api "repos/${GH_REPO}/contents/kernel/Makefile?ref=${PREV_TAG}" --jq .content 2>/dev/null | base64 -d 2>/dev/null | grep -oE 'DKSU_VERSION=[0-9]+' | head -n 1 | cut -d= -f2 || true)
             [ -n "$KSU_VER" ] || KSU_VER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
             SUSFS_SHA=$(grep '^SUSFS_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
-            SUSFS_VER="v2.4.0"
+            SUSFS_VER=$(gh release view "$PREV_TAG" --repo "$GH_REPO" --json body --jq .body 2>/dev/null | grep -oE 'SUSFS v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | awk '{print $2}' || true)
+            [ -n "$SUSFS_VER" ] || SUSFS_VER="v2.4.0"
             NAJIP_SHA=$(grep '^NAJIP_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
             NOMOUNT_SHA=$(grep '^NOMOUNT_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
             KERNEL_MODE="diwariskan dari \`${PREV_TAG}\`"
@@ -3243,8 +3286,9 @@ jobs:
             test -n "$PREV_TAG" || { echo "ERROR: PREV_TAG kosong saat mewariskan Manager"; exit 1; }
             gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "KernelSU_*.apk" --dir release-assets --clobber
             gh release download "$PREV_TAG" --repo "$GH_REPO" --pattern "ksud-aarch64-linux-android" --dir release-assets --clobber
-            APK_NAME=$(basename "$(find release-assets -maxdepth 1 -type f -name 'KernelSU_*.apk' | head -n 1)")
-            test -s "release-assets/${APK_NAME}"
+            APK_PATH=$(find release-assets -maxdepth 1 -type f -name 'KernelSU_*.apk' | head -n 1 || true)
+            test -n "$APK_PATH" && test -f "$APK_PATH" && test -s "$APK_PATH"
+            APK_NAME=$(basename "$APK_PATH")
             test -s "release-assets/ksud-aarch64-linux-android"
             # Re-verifikasi biner APK Sig Block 42 + ABI pada APK warisan
             python3 - "release-assets/${APK_NAME}" <<'REVERIFY_APK_PY'

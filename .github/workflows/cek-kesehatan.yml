@@ -240,18 +240,22 @@ jobs:
                       if h != "c4f70fb4ef510bbf06e9fc215e64aababe751573f0b8c851d93881cd322990bf":
                           dry_errs.append(f"sha256 Najip 0002 berubah: {h}")
                       else:
-                          pr = subprocess.run(["patch", "-d", dst, "-p1", "--no-backup-if-mismatch", "-F2"], stdin=open(p0002, "rb"), capture_output=True, text=True)
+                          with open(p0002, "rb") as pf:
+                              pr = subprocess.run(["patch", "-d", dst, "-p1", "--no-backup-if-mismatch", "-F2"], stdin=pf, capture_output=True, text=True)
                           if pr.returncode != 0:
                               dry_errs.append(f"patch 0002 gagal: {pr.stderr.strip()}")
                           for rel, anc in (
                               ("kernel/selinux/sepolicy.c", "\ttype->primary = 1;\n\ttype->value = value;\n\ttype->attribute = attr;\n"),
                               ("kernel/feature/selinux_hide.h", "static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, const bool types_only)\n"),
+                              ("kernel/feature/selinux_hide.h", "\tmemset_explicit(stack, s[1], n);\n}\n\n#endif\n"),
                               ("kernel/feature/selinux_hide.c", "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n\t\tmsleep(1000);\n"),
                               ("kernel/feature/selinux_hide_arm64.c", "static void *security_context_to_sid_core_fn __read_mostly = nullptr;\n"),
+                              ("kernel/feature/kernel_umount.c", "\tif (!ksu_kernel_umount_enabled)\n\t\treturn 0;\n\n\t// if there isn't any module mounted, just ignore it!\n\tif (!ksu_module_mounted)\n\t\treturn 0;\n"),
+                              ("kernel/feature/kernel_umount.c", "\tset_thread_flag(TIF_KSU_UNMOUNTABLE);\n"),
                           ):
                               txt = open(os.path.join(dst, rel), encoding="utf-8").read()
                               if txt.count(anc) != 1:
-                                  dry_errs.append(f"anchor SELinux timing hilang di {rel}")
+                                  dry_errs.append(f"anchor patch hilang di {rel}")
           rec(
               "4. Dry-run Najip 0002 + anchor SELinux timing",
               len(dry_errs) == 0,
