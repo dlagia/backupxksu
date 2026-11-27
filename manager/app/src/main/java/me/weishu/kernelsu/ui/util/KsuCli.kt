@@ -47,7 +47,6 @@ private fun getKsuDaemonPath(): String {
 
 // Single-quote a value for safe interpolation
 private fun String.shellQuote(): String = "'" + replace("'", "'\\''") + "'"
-private val MODULE_ID_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9._-]*$")
 
 data class FlashResult(val code: Int, val err: String, val showReboot: Boolean) {
     constructor(result: Shell.Result, showReboot: Boolean) : this(result.code, result.err.joinToString("\n"), showReboot)
