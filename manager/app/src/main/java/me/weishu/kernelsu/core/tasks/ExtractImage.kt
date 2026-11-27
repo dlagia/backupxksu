@@ -163,14 +163,19 @@ class ExtractImage(
             }
 
             ZipMethod.DEFLATED.code -> {
-                InflaterInputStream(
-                    channel.streamRead(entry.dataOffset, entry.compressedSize),
-                    Inflater(true),
-                    16 * 1024
-                ).use { input ->
-                    FileOutputStream(outFile).use { out ->
-                        input.copyTo(out)
+                val inflater = Inflater(true)
+                try {
+                    InflaterInputStream(
+                        channel.streamRead(entry.dataOffset, entry.compressedSize),
+                        inflater,
+                        16 * 1024
+                    ).use { input ->
+                        FileOutputStream(outFile).use { out ->
+                            input.copyTo(out)
+                        }
                     }
+                } finally {
+                    inflater.end()
                 }
             }
 

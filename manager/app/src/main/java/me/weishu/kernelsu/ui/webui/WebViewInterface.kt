@@ -60,17 +60,21 @@ class WebViewInterface(private val state: WebUIState) {
         exec(cmd, null, callbackFunc)
     }
 
+    private fun shellQuote(arg: String): String = "'${arg.replace("'", "'\\''")}'"
+
     private fun processOptions(sb: StringBuilder, options: String?) {
         val opts = if (options == null) JSONObject() else JSONObject(options)
 
         val cwd = opts.optString("cwd")
         if (!TextUtils.isEmpty(cwd)) {
-            sb.append("cd ${cwd};")
+            sb.append("cd ${shellQuote(cwd)};")
         }
 
         opts.optJSONObject("env")?.let { env ->
             env.keys().forEach { key ->
-                sb.append("export ${key}=${env.getString(key)};")
+                if (key.matches(Regex("^[A-Za-z_][A-Za-z0-9_]*$"))) {
+                    sb.append("export ${key}=${shellQuote(env.getString(key))};")
+                }
             }
         }
     }
@@ -109,10 +113,10 @@ class WebViewInterface(private val state: WebUIState) {
         processOptions(finalCommand, options)
 
         if (args.isNotEmpty()) {
-            finalCommand.append(command).append(" ")
+            finalCommand.append(shellQuote(command)).append(" ")
             val argsArray = JSONArray(args)
             for (i in 0 until argsArray.length()) {
-                finalCommand.append(argsArray.getString(i)).append(" ")
+                finalCommand.append(shellQuote(argsArray.getString(i))).append(" ")
             }
         } else {
             finalCommand.append(command)
@@ -150,12 +154,6 @@ class WebViewInterface(private val state: WebUIState) {
         }
 
         completableFuture.thenAccept { result ->
-            val emitExitCode =
-                $$"javascript: (function() { try { $${callbackFunc}.emit('exit', $${result.code}); } catch(e) { console.error(`emitExit error: ${e}`); } })();"
-            webView?.post {
-                webView?.loadUrl(emitExitCode)
-            }
-
             if (result.code != 0) {
                 val emitErrCode =
                     "javascript: (function() { try { var err = new Error(); err.exitCode = ${result.code}; err.message = ${
@@ -168,6 +166,12 @@ class WebViewInterface(private val state: WebUIState) {
                 webView?.post {
                     webView?.loadUrl(emitErrCode)
                 }
+            }
+
+            val emitExitCode =
+                $$"javascript: (function() { try { $${callbackFunc}.emit('exit', $${result.code}); } catch(e) { console.error(`emitExit error: ${e}`); } })();"
+            webView?.post {
+                webView?.loadUrl(emitExitCode)
             }
         }.whenComplete { _, _ ->
             runCatching { shell.close() }

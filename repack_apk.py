@@ -15,19 +15,49 @@ def workspace_root() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _strip_jsonc_comments(text: str) -> str:
+    """Strip // and /* */ comments outside JSON string literals."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(i + 2, n)
+        else:
+            out.append(ch)
+            i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
 def load_jsonc(path: Path) -> dict:
     raw = path.read_text(encoding="utf-8")
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
-        try:
-            import jsonc  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "JSONC config requires optional dependency 'json-with-comments'. "
-                "Install it with: pip install json-with-comments"
-            ) from exc
-        return jsonc.loads(raw)
+        return json.loads(_strip_jsonc_comments(raw))
 
 
 def merge_config(file_cfg: dict, args: argparse.Namespace) -> dict:
@@ -272,6 +302,15 @@ def repack_apk(
         with ZipFile(apk_path, "r") as zin, ZipFile(out_unsigned_path, "w") as zout:
             for info in zin.infolist():
                 name = info.filename
+
+                # Drop stale v1 APK signature files so v2-only signing stays clean.
+                if name.startswith("META-INF/"):
+                    upper = name.upper()
+                    if (
+                        upper == "META-INF/MANIFEST.MF"
+                        or upper.endswith((".SF", ".RSA", ".DSA", ".EC"))
+                    ):
+                        continue
 
                 if name.startswith("lib/") and arch_filters:
                     parts = name.split("/")

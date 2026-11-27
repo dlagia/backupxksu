@@ -11,8 +11,6 @@
 #include <android/log.h>
 #include <dirent.h>
 #include <cstdlib>
-
-#include <unistd.h>
 #include <climits>
 #include <sys/syscall.h>
 #include <cerrno>
@@ -250,10 +248,14 @@ bool is_kernel_umount_enabled() {
 }
 
 int set_selinux_hide_enabled(bool enabled) {
-    if (!set_feature(KSU_FEATURE_SELINUX_HIDE, enabled ? 1 : 0)) {
-        return -errno;
+    struct ksu_set_feature_cmd cmd = {};
+    cmd.feature_id = KSU_FEATURE_SELINUX_HIDE;
+    cmd.value = enabled ? 1 : 0;
+    int ret = ksuctl(KSU_IOCTL_SET_FEATURE, &cmd);
+    if (ret < 0) {
+        return errno ? -errno : -EIO;
     }
-    return 0;
+    return ret == 0 ? 0 : -EIO;
 }
 
 bool is_selinux_hide_enabled() {

@@ -47,6 +47,7 @@ private fun getKsuDaemonPath(): String {
 
 // Single-quote a value for safe interpolation
 private fun String.shellQuote(): String = "'" + replace("'", "'\\''") + "'"
+private val MODULE_ID_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9._-]*$")
 
 data class FlashResult(val code: Int, val err: String, val showReboot: Boolean) {
     constructor(result: Shell.Result, showReboot: Boolean) : this(result.code, result.err.joinToString("\n"), showReboot)
@@ -140,7 +141,8 @@ private suspend fun readFeatureValue(args: String): Long? = withContext(Dispatch
 fun install() {
     val start = SystemClock.elapsedRealtime()
     val libadbroot = File(ksuApp.applicationInfo.nativeLibraryDir, "libadbroot.so").absolutePath
-    val result = execKsud("install --libadbroot $libadbroot --data-path ${ksuApp.applicationInfo.deviceProtectedDataDir}", true)
+    val dataPath = ksuApp.applicationInfo.deviceProtectedDataDir
+    val result = execKsud("install --libadbroot ${libadbroot.shellQuote()} --data-path ${dataPath.shellQuote()}", true)
     Log.w(TAG, "install result: $result, cost: ${SystemClock.elapsedRealtime() - start}ms")
 }
 
@@ -165,10 +167,11 @@ fun getSuperuserCount(): Int {
 }
 
 fun toggleModule(id: String, enable: Boolean): Boolean {
+    if (!MODULE_ID_REGEX.matches(id)) return false
     val cmd = if (enable) {
-        "module enable $id"
+        "module enable ${id.shellQuote()}"
     } else {
-        "module disable $id"
+        "module disable ${id.shellQuote()}"
     }
     val result = execKsud(cmd, true)
     Log.i(TAG, "$cmd result: $result")
@@ -176,14 +179,16 @@ fun toggleModule(id: String, enable: Boolean): Boolean {
 }
 
 fun undoUninstallModule(id: String): Boolean {
-    val cmd = "module undo-uninstall $id"
+    if (!MODULE_ID_REGEX.matches(id)) return false
+    val cmd = "module undo-uninstall ${id.shellQuote()}"
     val result = execKsud(cmd, true)
     Log.i(TAG, "undo uninstall module $id result: $result")
     return result
 }
 
 fun uninstallModule(id: String): Boolean {
-    val cmd = "module uninstall $id"
+    if (!MODULE_ID_REGEX.matches(id)) return false
+    val cmd = "module uninstall ${id.shellQuote()}"
     val result = execKsud(cmd, true)
     Log.i(TAG, "uninstall module $id result: $result")
     return result
@@ -386,12 +391,11 @@ fun installBoot(
     val resolver = ksuApp.contentResolver
 
     val bootFile = bootUri?.let { uri ->
-        with(resolver.openInputStream(uri)) {
+        resolver.openInputStream(uri)?.use { input ->
             val bootFile = File(ksuApp.cacheDir, "boot.img")
             bootFile.outputStream().use { output ->
-                this?.copyTo(output)
+                input.copyTo(output)
             }
-
             bootFile
         }
     }
@@ -402,7 +406,7 @@ fun installBoot(
         // no boot.img, use -f to flash
         " -f"
     } else {
-        " -b ${bootFile.absolutePath}"
+        " -b ${bootFile.absolutePath.shellQuote()}"
     }
     cmd += bootPatchFlags(allowShell, enableAdb, forceBackup)
 
@@ -412,19 +416,19 @@ fun installBoot(
 
     val lkmFile = writeLkmFile(lkm)
     if (lkmFile != null) {
-        cmd += " -m ${lkmFile.absolutePath}"
+        cmd += " -m ${lkmFile.absolutePath.shellQuote()}"
     } else if (lkm is LkmSelection.KmiString) {
-        cmd += " --kmi ${lkm.value}"
+        cmd += " --kmi ${lkm.value.shellQuote()}"
     }
 
     if (bootFile != null) {
         val downloadsDir =
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        cmd += " -o $downloadsDir"
+        cmd += " -o ${downloadsDir.absolutePath.shellQuote()}"
     }
 
     partition?.let { part ->
-        cmd += " --partition $part"
+        cmd += " --partition ${part.shellQuote()}"
     }
 
     val result = flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
@@ -455,33 +459,31 @@ fun downloadBoot(
     var probedKmi: String? = null
     try {
         onStdout("- Downloading and extracting boot image")
-        val channel = DataSourceChannel(newDownloadClient(), url)
-        val magic = readMagic(channel)
-        val image = ExtractImage(bootFile, onStdout)
-        // Extract the KMI here while the payload is open. ZipFile closes the
-        // channel it is built on, so probe on a separate channel.
-        val probeChannel = DataSourceChannel(newDownloadClient(), url)
-        probedKmi = try {
-            if (magic == "CrAU") {
-                ExtractImage.probePayload(
-                    probeChannel,
-                    withKmi = lkm is LkmSelection.KmiNone,
-                    onProgress = onStdout,
-                ).kmi
-            } else {
-                ExtractImage.probe(
-                    probeChannel,
-                    withKmi = lkm is LkmSelection.KmiNone,
-                    onProgress = onStdout,
-                ).kmi
+        DataSourceChannel(newDownloadClient(), url).use { channel ->
+            val magic = readMagic(channel)
+            val image = ExtractImage(bootFile, onStdout)
+            // Extract the KMI here while the payload is open. ZipFile closes the
+            // channel it is built on, so probe on a separate channel.
+            probedKmi = DataSourceChannel(newDownloadClient(), url).use { probeChannel ->
+                if (magic == "CrAU") {
+                    ExtractImage.probePayload(
+                        probeChannel,
+                        withKmi = lkm is LkmSelection.KmiNone,
+                        onProgress = onStdout,
+                    ).kmi
+                } else {
+                    ExtractImage.probe(
+                        probeChannel,
+                        withKmi = lkm is LkmSelection.KmiNone,
+                        onProgress = onStdout,
+                    ).kmi
+                }
             }
-        } finally {
-            probeChannel.close()
-        }
-        if (magic == "CrAU") {
-            image.consumePayload(channel, partition)
-        } else {
-            image.consume(channel, partition)
+            if (magic == "CrAU") {
+                image.consumePayload(channel, partition)
+            } else {
+                image.consume(channel, partition)
+            }
         }
     } catch (e: Exception) {
         bootFile.delete()
@@ -503,34 +505,23 @@ fun downloadBoot(
         return FlashResult(-1, "Failed to determine KMI from the package", false)
     }
 
-    var cmd = "${getKsuDaemonPath()} boot-patch -b ${bootFile.absolutePath}"
+    var cmd = "${getKsuDaemonPath()} boot-patch -b ${bootFile.absolutePath.shellQuote()}"
     cmd += bootPatchFlags(allowShell, enableAdb, forceBackup)
 
     val lkmFile = writeLkmFile(lkm)
     if (lkmFile != null) {
-        cmd += " -m ${lkmFile.absolutePath}"
+        cmd += " -m ${lkmFile.absolutePath.shellQuote()}"
     } else if (lkm is LkmSelection.KmiString) {
-        cmd += " --kmi ${lkm.value}"
+        cmd += " --kmi ${lkm.value.shellQuote()}"
     }
-    if (autoKmi != null) cmd += " --kmi $autoKmi"
-    cmd += " --partition $partition"
+    if (autoKmi != null) cmd += " --kmi ${autoKmi.shellQuote()}"
+    cmd += " --partition ${partition.shellQuote()}"
     // ksud defaults to cwd, which is read-only in the su session; use Downloads.
     val downloadsDir =
         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-    cmd += " -o $downloadsDir"
+    cmd += " -o ${downloadsDir.absolutePath.shellQuote()}"
 
-    val stdoutCallback: CallbackList<String?> = object : CallbackList<String?>() {
-        override fun onAddElement(s: String?) {
-            onStdout(s ?: "")
-        }
-    }
-    val stderrCallback: CallbackList<String?> = object : CallbackList<String?>() {
-        override fun onAddElement(s: String?) {
-            onStderr(s ?: "")
-        }
-    }
-
-    val result = Shell.getShell().newJob().add(cmd).to(stdoutCallback, stderrCallback).exec()
+    val result = flashWithIO(cmd, onStdout, onStderr)
     lkmFile?.delete()
     bootFile.delete()
     return FlashResult(result, false)
@@ -538,19 +529,20 @@ fun downloadBoot(
 
 suspend fun probeRemoteBootPartitions(url: String): ProbeResult = withContext(Dispatchers.IO) {
     Log.d(TAG, "probe start: $url")
-    val channel = DataSourceChannel(newDownloadClient(), url)
-    Log.d(TAG, "probe connected, size=${channel.size()}")
-    val magic = readMagic(channel)
-    Log.d(TAG, "probe magic: $magic")
-    // Only list the partitions here; the KMI is extracted later when the
-    // payload is downloaded for patching.
-    val result = if (magic == "CrAU") {
-        ExtractImage.probePayload(channel, withKmi = false)
-    } else {
-        ExtractImage.probe(channel, withKmi = false)
+    DataSourceChannel(newDownloadClient(), url).use { channel ->
+        Log.d(TAG, "probe connected, size=${channel.size()}")
+        val magic = readMagic(channel)
+        Log.d(TAG, "probe magic: $magic")
+        // Only list the partitions here; the KMI is extracted later when the
+        // payload is downloaded for patching.
+        val result = if (magic == "CrAU") {
+            ExtractImage.probePayload(channel, withKmi = false)
+        } else {
+            ExtractImage.probe(channel, withKmi = false)
+        }
+        Log.d(TAG, "probe partitions: ${result.partitions}")
+        result
     }
-    Log.d(TAG, "probe partitions: ${result.partitions}")
-    result
 }
 
 private fun newDownloadClient(): OkHttpClient {
@@ -695,7 +687,7 @@ fun deleteAppProfileTemplate(id: String): Boolean {
 fun forceStopApp(packageName: String, userId: Int? = null) {
     val shell = getRootShell()
     val userArg = userId?.let { " --user $it" } ?: ""
-    val result = shell.newJob().add("am force-stop$userArg $packageName").exec()
+    val result = shell.newJob().add("am force-stop$userArg ${packageName.shellQuote()}").exec()
     Log.i(TAG, "force stop $packageName result: $result")
 }
 
@@ -704,7 +696,7 @@ fun launchApp(packageName: String, userId: Int? = null) {
     val userArg = userId?.let { " --user $it" } ?: ""
     val result =
         shell.newJob()
-            .add("cmd package resolve-activity --brief$userArg $packageName | tail -n 1 | xargs cmd activity start-activity$userArg -n")
+            .add("cmd package resolve-activity --brief$userArg ${packageName.shellQuote()} | tail -n 1 | xargs cmd activity start-activity$userArg -n")
             .exec()
     Log.i(TAG, "launch $packageName result: $result")
 }
