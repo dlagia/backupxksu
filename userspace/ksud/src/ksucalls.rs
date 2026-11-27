@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 // sigsys handler
 std::thread_local! {
@@ -84,7 +84,7 @@ const SU_DRIVER_FD_NAME: &str = "anon_inode:[ksu_driver_su]";
 
 // Global driver fd cache
 static DRIVER_FD: OnceLock<RawFd> = OnceLock::new();
-static INFO_CACHE: OnceLock<ksu_uapi::ksu_get_info_cmd> = OnceLock::new();
+static INFO_CACHE: Mutex<Option<ksu_uapi::ksu_get_info_cmd>> = Mutex::new(None);
 
 fn scan_driver_fd() -> io::Result<Option<RawFd>> {
     let fd_dir = fs::read_dir("/proc/self/fd")?;
@@ -164,18 +164,23 @@ fn ksuctl<T>(request: u32, arg: *mut T) -> Result<i32> {
 
 // API implementations
 pub fn get_info() -> ksu_uapi::ksu_get_info_cmd {
-    *INFO_CACHE.get_or_init(|| {
-        let mut cmd = ksu_uapi::ksu_get_info_cmd {
-            version: 0,
-            flags: 0,
-            features: 0,
-            uapi_version: 0,
-        };
-        if ksuctl(ksu_uapi::KSU_IOCTL_GET_INFO, &raw mut cmd).is_err() {
-            let _ = ksuctl(ksu_uapi::KSU_IOCTL_GET_INFO_LEGACY, &raw mut cmd);
-        }
-        cmd
-    })
+    let mut cache = INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = *cache {
+        return cached;
+    }
+    let mut cmd = ksu_uapi::ksu_get_info_cmd {
+        version: 0,
+        flags: 0,
+        features: 0,
+        uapi_version: 0,
+    };
+    if ksuctl(ksu_uapi::KSU_IOCTL_GET_INFO, &raw mut cmd).is_err() {
+        let _ = ksuctl(ksu_uapi::KSU_IOCTL_GET_INFO_LEGACY, &raw mut cmd);
+    }
+    if cmd.version != 0 {
+        *cache = Some(cmd);
+    }
+    cmd
 }
 
 pub fn get_version() -> i32 {

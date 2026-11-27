@@ -25,10 +25,9 @@ struct root_profile {
     uint64 flags;
 };
 
-// Define the non_root_profile structure with padding for 64-bit alignment.
+// Define the non_root_profile structure (1-byte aligned in uapi/app_profile.h).
 struct non_root_profile {
     byte umount_modules;
-    char padding[7]; // Padding to make the total size a multiple of 8.
 };
 
 // Define the rp_config structure with padding for 64-bit alignment.
@@ -41,13 +40,11 @@ struct rp_config_t {
     struct root_profile profile;
 };
 
-// Define the nrp_config structure with padding for 64-bit alignment.
+// Define the nrp_config structure matching uapi/app_profile.h union size (512 bytes).
 struct nrp_config_t {
     byte use_default;
-    char padding1[7]; // Padding to make the total size a multiple of 8.
-
     struct non_root_profile profile;
-    char padding2[496]; // Padding to match sizeof(rp_config_t) = 512 bytes.
+    char padding2[510]; // Padding to match sizeof(rp_config_t) = 512 bytes.
 };
 
 // Define the main app_profile structure

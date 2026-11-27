@@ -144,16 +144,24 @@ pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
 
     let self_path = std::env::current_exe().context("Failed to get self exe path")?;
 
+    anyhow::ensure!(
+        !package_name.is_empty()
+            && package_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_'),
+        "Invalid package name: {package_name}"
+    );
+    let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let self_quoted = shell_quote(&self_path.to_string_lossy());
+    let pkg_quoted = shell_quote(package_name);
+
     // Execute late-load with --post-magica via adb shell.
     // The late-load process has full root + su domain and will:
     // 1. Load kernelsu.ko, enforce SELinux, run stage scripts
     // 2. Restore adb properties (disable adb root/tcp mode)
     let allow_shell_arg = if allow_shell { " --allow-shell" } else { "" };
     let cmd = format!(
-        "{} late-load --post-magica --package-name {}{}",
-        self_path.display(),
-        package_name,
-        allow_shell_arg
+        "{self_quoted} late-load --post-magica --package-name {pkg_quoted}{allow_shell_arg}"
     );
     info!("Executing '{cmd}' via adb shell...");
     let mut stdout = Vec::new();

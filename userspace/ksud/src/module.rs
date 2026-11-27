@@ -1037,8 +1037,21 @@ fn resolve_module_icon_path(
         }
         let candidate = module_path.join(path);
         if candidate.exists() && candidate.is_file() {
-            if let Some(s) = candidate.to_str() {
-                module_prop_map.insert(key.to_owned(), s.to_string());
+            if let (Ok(canon_mod), Ok(canon_cand)) =
+                (std::fs::canonicalize(module_path), std::fs::canonicalize(&candidate))
+            {
+                if canon_cand.starts_with(&canon_mod) {
+                    if let Some(s) = canon_cand.to_str() {
+                        module_prop_map.insert(key.to_owned(), s.to_string());
+                    }
+                } else {
+                    log::warn!(
+                        "Rejected {} symlink escaping module dir {}: {}",
+                        key,
+                        module_prop_map.get("id").map_or("", String::as_str),
+                        icon_value
+                    );
+                }
             }
         } else {
             log::debug!(

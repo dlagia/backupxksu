@@ -195,8 +195,8 @@ mount_partitions() {
 
   # Mount ro partitions
   if is_mounted /system_root; then
-    umount /system 2&>/dev/null
-    umount /system_root 2&>/dev/null
+    umount /system 2>/dev/null
+    umount /system_root 2>/dev/null
   fi
   mount_ro_ensure "system$SLOT app$SLOT" /system
   if [ -f /system/init -o -L /system/init ]; then
@@ -318,6 +318,11 @@ mark_remove() {
   mkdir -p ${1%/*} 2>/dev/null
   mknod $1 c 0 0
   chmod 644 $1
+}
+
+mark_replace() {
+  mkdir -p "$1" 2>/dev/null
+  mktouch "$1/.replace"
 }
 
 request_size_check() {

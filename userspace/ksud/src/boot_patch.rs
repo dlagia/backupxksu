@@ -39,7 +39,7 @@ mod android {
 
     pub(super) fn ensure_gki_kernel() -> Result<()> {
         let version = get_kernel_version()?;
-        let is_gki = version.0 == 5 && version.1 >= 10 || version.2 > 5;
+        let is_gki = version.0 == 5 && version.1 >= 10 || version.0 > 5;
         ensure!(is_gki, "only support GKI kernel");
         Ok(())
     }
@@ -294,9 +294,13 @@ mod android {
         let current_slot = current_slot.trim();
         let target_slot = i32::from(current_slot == "0");
 
-        Command::new(BOOTCTL_PATH)
-            .arg(format!("set-active-boot-slot {target_slot}"))
+        let status = Command::new(BOOTCTL_PATH)
+            .args(["set-active-boot-slot", &target_slot.to_string()])
             .status()?;
+        ensure!(
+            status.success(),
+            "bootctl set-active-boot-slot {target_slot} failed: {status}"
+        );
 
         let post_fs_data = Path::new(ADB_DIR).join("post-fs-data.d");
         utils::ensure_dir_exists(&post_fs_data)?;
