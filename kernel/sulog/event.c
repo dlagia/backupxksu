@@ -194,10 +194,14 @@ static struct ksu_sulog_pending_event *ksu_sulog_capture(__u16 event_type, const
 		if (!filename_len)
 			goto out_free_payload;
 	} else {
-		ssize_t copied = strscpy(filename_buf, kernel_filename, min(remaining, KSU_SULOG_MAX_FILENAME_LEN));
-		if (copied <= 0)
+		__u32 cap = min(remaining, KSU_SULOG_MAX_FILENAME_LEN);
+		ssize_t copied = strscpy(filename_buf, kernel_filename, cap);
+		if (copied == -E2BIG)
+			filename_len = cap;
+		else if (copied < 0)
 			goto out_free_payload;
-		filename_len = (__u32)copied + 1;
+		else
+			filename_len = (__u32)copied + 1;
 	}
 
 	remaining -= filename_len;

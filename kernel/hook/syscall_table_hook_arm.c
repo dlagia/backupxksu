@@ -51,7 +51,8 @@ asmlinkage long hook_armeabi_execve(const struct pt_regs *regs)
 	void ***argv = (void ***)&regs->regs[1];
 	void ***envp = (void ***)&regs->regs[2];
 
-	ksu_handle_sys_execve(filename, argv, envp);
+	if (unlikely(ksu_handle_sys_execve(filename, argv, envp)))
+		return 0;
 	return sys_execve(regs);
 }
 
@@ -64,7 +65,8 @@ asmlinkage long hook_armeabi_execveat(const struct pt_regs *regs)
 	void ***envp = (void ***)&regs->regs[3];
 	int *flags = (int *)&regs->regs[4];
 
-	ksu_handle_sys_execveat(fd, filename, argv, envp, flags);
+	if (unlikely(ksu_handle_sys_execveat(fd, filename, argv, envp, flags)))
+		return 0;
 	return sys_execveat(regs);
 }
 
@@ -120,7 +122,8 @@ asmlinkage long hook_armeabi_reboot(int magic1, int magic2, unsigned int cmd, vo
 static void *armeabi_execve __read_mostly = nullptr;
 asmlinkage long hook_armeabi_execve(const char __user * filename, const char __user *const __user * argv, const char __user *const __user * envp)
 {
-	ksu_handle_sys_execve(&filename, (void ***)&argv, (void ***)&envp);
+	if (unlikely(ksu_handle_sys_execve(&filename, (void ***)&argv, (void ***)&envp)))
+		return 0;
 	return sys_execve(filename, argv, envp);
 }
 
@@ -130,7 +133,8 @@ __weak long sys_execveat(int fd, const char __user * filename, const char __user
 static void *armeabi_execveat __read_mostly = nullptr;
 asmlinkage long hook_armeabi_execveat(int fd, const char __user * filename, const char __user *const __user * argv, const char __user *const __user * envp, int flags)
 {
-	ksu_handle_sys_execveat(&fd, &filename, (void ***)&argv, (void ***)&envp, &flags);
+	if (unlikely(ksu_handle_sys_execveat(&fd, &filename, (void ***)&argv, (void ***)&envp, &flags)))
+		return 0;
 	return sys_execveat(fd, filename, argv, envp, flags);
 }
 

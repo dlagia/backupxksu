@@ -115,6 +115,10 @@ increment:
 	curr = curr + 4;
 	goto start_scan;
 bail:;
+	if (cnt > highest) {
+		highest = cnt;
+		best_addr_end = addr_end;
+	}
 	char cbuf[KSYM_SYMBOL_LEN];
 	sprint_symbol(cbuf, best_addr_end);
 	pr_info("%s: highest: %u end_addr: 0x%lx owned by: %s\n", __func__, highest, best_addr_end, cbuf);

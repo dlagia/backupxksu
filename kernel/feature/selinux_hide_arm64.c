@@ -46,7 +46,6 @@ __attribute__((used)) struct page *sh_selinux_kernel_status_page(void)
 	if (current_uid().val < 10000)
 		goto orig_page;
 
-	assume(!!ksu_fake_status_page);
 	if (unlikely(!ksu_fake_status_page))
 		goto orig_page;
 
@@ -351,6 +350,7 @@ __overloaded static int sh_security_context_to_sid_legacy(SECURITY_CONTEXT_TO_SI
 
 static inline int patch_branch_context_to_sid_inode_setxattr(void)
 {
+	int ret = -ENOENT;
 	uintptr_t target_callsite = kallsyms_lookup_retry("selinux_inode_setxattr");
 	uintptr_t symbol_addr = kallsyms_lookup_retry("security_context_to_sid_core");
 	if (!symbol_addr || !target_callsite)
@@ -359,7 +359,7 @@ static inline int patch_branch_context_to_sid_inode_setxattr(void)
 	if (!security_context_to_sid_core_fn)
 		security_context_to_sid_core_fn = (void *)symbol_addr;
 
-	int ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
+	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
 	pr_info("selinux_hide: hook_site: selinux_inode_setxattr->security_context_to_sid_core ret: %d \n", ret);
 	if (!ret)
 		goto success_xattr;
@@ -384,6 +384,7 @@ failure_xattr:
 
 static inline int patch_branch_context_to_sid_procattr(void)
 {
+	int ret = -ENOENT;
 	uintptr_t target_callsite = 0x0;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 	if (!target_callsite) 
@@ -398,7 +399,7 @@ static inline int patch_branch_context_to_sid_procattr(void)
 	if (!security_context_to_sid_core_fn)
 		security_context_to_sid_core_fn = (void *)symbol_addr;
 
-	int ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
+	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_core);
 	pr_info("selinux_hide: hook_site: selinux_setprocattr->security_context_to_sid_core ret: %d \n", ret);
 	if (!ret)
 		goto success_procattr;

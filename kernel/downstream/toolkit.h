@@ -99,52 +99,66 @@ change_spoof_uname:
 	pr_info("toolkit: ppptr: 0x%lx \n", (uintptr_t)ppptr);
 
 	// arg here is ***, dereference to pull out **
-	if (copy_from_user(&u_pptr, (void __user *)*ppptr, sizeof(u_pptr)))
-		return 0;
+#ifdef CONFIG_COMPAT
+	if (is_compat_task()) {
+		compat_uptr_t c_pptr = 0;
+		compat_uptr_t c_ptr = 0;
+		if (copy_from_user(&c_pptr, (void __user *)*ppptr, sizeof(c_pptr)))
+			return 0;
+		u_pptr = (uint64_t)c_pptr;
+		pr_info("toolkit: u_pptr: 0x%lx \n", (uintptr_t)u_pptr);
+		if (copy_from_user(&c_ptr, (void __user *)u_pptr, sizeof(c_ptr)))
+			return 0;
+		u_ptr = (uint64_t)c_ptr;
+	} else
+#endif
+	{
+		if (copy_from_user(&u_pptr, (void __user *)*ppptr, sizeof(u_pptr)))
+			return 0;
 
-	pr_info("toolkit: u_pptr: 0x%lx \n", (uintptr_t)u_pptr);
+		pr_info("toolkit: u_pptr: 0x%lx \n", (uintptr_t)u_pptr);
 
-	// now we got the __user **
-	// we cannot dereference this as this is __user
-	// we just do another copy_from_user to get it
-	if (copy_from_user(&u_ptr, (void __user *)u_pptr, sizeof(u_ptr)))
-		return 0;
+		// now we got the __user **
+		// we cannot dereference this as this is __user
+		// we just do another copy_from_user to get it
+		if (copy_from_user(&u_ptr, (void __user *)u_pptr, sizeof(u_ptr)))
+			return 0;
+	}
 
 	pr_info("toolkit: u_ptr: 0x%lx \n", (uintptr_t)u_ptr);
 
 	// for release
-	if (strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf)) < 0)
+	long rel_len = strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf));
+	if (rel_len < 0)
 		return 0;
+	release_buf[sizeof(release_buf) - 1] = '\0';
 
 	// for version
 	if (strncpy_from_user(version_buf, (char __user *)(u_ptr + strlen(release_buf) + 1), sizeof(version_buf)) < 0)
 		return 0;
+	version_buf[sizeof(version_buf) - 1] = '\0';
 
-	release_buf[sizeof(release_buf) - 1] = '\0'; 
-	version_buf[sizeof(version_buf) - 1] = '\0'; 
+	constexpr char d[] = "default";
 
+	down_write(&uts_sem);
+	struct new_utsname *u = utsname();
 	if (original_release_buf[0] == '\0') {
-		struct new_utsname *u_curr = utsname();
 		// we save current version as the original before modifying
-		strscpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
-		strscpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
+		strscpy(original_release_buf, u->release, sizeof(original_release_buf));
+		strscpy(original_version_buf, u->version, sizeof(original_version_buf));
 		pr_info("toolkit: original uname saved: %s %s\n", original_release_buf, original_version_buf);
 	}
 
-	constexpr char d[] = "default";
 	if (!memcmp_inline(release_buf, d, sizeof(d)))
 		memcpy(release_buf, original_release_buf, sizeof(release_buf));
 	if (!memcmp_inline(version_buf, d, sizeof(d)))
 		memcpy(version_buf, original_version_buf, sizeof(version_buf));
 
-	pr_info("toolkit: spoofing kernel to: %s - %s\n", release_buf, version_buf);
-
-	struct new_utsname *u = utsname();
-
-	down_write(&uts_sem);
 	strscpy(u->release, release_buf, sizeof(u->release));
 	strscpy(u->version, version_buf, sizeof(u->version));
 	up_write(&uts_sem);
+
+	pr_info("toolkit: spoofing kernel to: %s - %s\n", release_buf, version_buf);
 
 	// we write our confirmation on **
 	return !!copy_to_user((void __user *)*arg, &reply, sizeof(reply));

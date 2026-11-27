@@ -163,14 +163,22 @@ KEEP_SYMBOL_NO_TAIL int ksu_vfs_fstatat(int dfd, const char __user *filename, st
 // execve
 KEEP_SYMBOL_NO_TAIL int ksu_do_execveat_common(int fd, struct filename *filename, struct user_arg_ptr argv, struct user_arg_ptr envp, int flags)
 {
-	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+	if (unlikely(ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags))) {
+		if (!IS_ERR_OR_NULL(filename))
+			putname(filename);
+		return 0;
+	}
 	return ksu_do_execveat_common(fd, filename, argv, envp, flags);
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
 KEEP_SYMBOL_NO_TAIL int ksu_do_execve_file(int fd, struct filename *restrict filename, struct user_arg_ptr argv, struct user_arg_ptr envp, int flags, struct file *restrict file)
 {
-	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+	if (unlikely(ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags))) {
+		if (!IS_ERR_OR_NULL(filename))
+			putname(filename);
+		return 0;
+	}
 	return ksu_do_execve_file(fd, filename, argv, envp, flags, file);
 }
 #endif // < 5.9

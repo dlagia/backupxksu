@@ -66,9 +66,9 @@ static inline struct ksu_hide_buf *ksu_selinux_hide_get_buf(struct ksu_hide_buf 
 
 check_buf:
 	buf = __atomic_load_n(g_buf, __ATOMIC_ACQUIRE);
-	__atomic_store_n(slot, buf, __ATOMIC_RELEASE);
+	__atomic_store_n(slot, buf, __ATOMIC_SEQ_CST);
 
-	if (buf != __atomic_load_n(g_buf, __ATOMIC_ACQUIRE))
+	if (buf != __atomic_load_n(g_buf, __ATOMIC_SEQ_CST))
 		goto check_buf;
 
 	return buf;
@@ -92,7 +92,7 @@ static inline void ksu_selinux_hide_hazptr_free(struct ksu_hide_buf *old_ptr)
 	unsigned int cpu;
 	for_each_possible_cpu(cpu) {
 		struct ksu_hide_buf **slot = per_cpu_ptr(ksu_selinux_hide_hazptr_slot, cpu);
-		while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == old_ptr)
+		while (__atomic_load_n(slot, __ATOMIC_SEQ_CST) == old_ptr)
 			cpu_relax();
 	}
 
@@ -143,7 +143,7 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 		char *w_ptr = new_ptr->data + old_len;
 		sprintf(w_ptr, ":%s:", name);
 
-		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_type_list, new_ptr, __ATOMIC_ACQ_REL);
+		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_type_list, new_ptr, __ATOMIC_SEQ_CST);
 		ksu_selinux_hide_hazptr_free(old_ptr);
 
 		pr_info("selinux_hide: tracking type: %s\n", w_ptr);
@@ -199,7 +199,7 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 		char *w_ptr_tgt = w_ptr_src + strlen(w_ptr_src) + 1;
 		sprintf(w_ptr_tgt, ":%s:", tgt);
 
-		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_rule_list, new_ptr, __ATOMIC_ACQ_REL);
+		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_rule_list, new_ptr, __ATOMIC_SEQ_CST);
 		ksu_selinux_hide_hazptr_free(old_ptr);
 
 		pr_info("selinux_hide: tracking rule: %s %s\n", w_ptr_src, w_ptr_tgt);
@@ -264,15 +264,19 @@ check_rule:
 
 static __always_inline void replace_after_second_colon(char *str, size_t bound)
 {
-	if (!str)
+	if (!str || !bound)
 		return;
 
 	const char *first = __builtin_memchr(str, ':', bound);
 	if (!first)
 		return;
 
-	char *second = __builtin_memchr(first, ':', bound - (first - str));
-	if (!second || !second[1] || !second[2])
+	size_t rem = bound - (size_t)(first - str) - 1;
+	if (!rem)
+		return;
+
+	char *second = __builtin_memchr(first + 1, ':', rem);
+	if (!second || (size_t)(second - str) + 2 >= bound || !second[1] || !second[2])
 		return;
 
 	if (second[2] != '6')

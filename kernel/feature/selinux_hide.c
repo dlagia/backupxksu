@@ -275,7 +275,6 @@ static __nocfi int ksu_sel_open_handle_status(struct inode *inode, struct file *
 	if (current_uid().val < 10000)
 		goto orig_page;
 
-	assume(!!ksu_fake_status_page);
 	if (unlikely(!ksu_fake_status_page))
 		goto orig_page;
 

@@ -426,7 +426,7 @@ static void migrate_profile(u32 version, struct app_profile *profile)
 			domain = profile->rp_config.profile.selinux_domain;
 			if (strncmp(domain, "u:r:su:s0", domain_len) == 0) {
 				strscpy_pad(domain, KSU_DEFAULT_SELINUX_DOMAIN, domain_len);
-				pr_info("migrated domain of profile: %s\n", profile->key);
+				pr_info("migrated domain of profile: %.*s\n", (int)sizeof(profile->key) - 1, profile->key);
 			}
 		}
 		fallthrough;

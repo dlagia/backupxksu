@@ -195,7 +195,7 @@ static void ksu_hostsredirect_init()
 	replace_syscall((void *)&armeabi_openat, __ARMEABI_openat, (void *)hook_armeabi_openat, compat_sct);
 # endif
 #else
-	replace_syscall((void *)&armeabi_openat, __AARCH64_openat, (void *)hook_armeabi_openat, native_sct);
+	replace_syscall((void *)&armeabi_openat, __ARMEABI_openat, (void *)hook_armeabi_openat, native_sct);
 #endif
 	return;
 }

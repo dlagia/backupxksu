@@ -227,7 +227,7 @@ scan_start:
 
 step_up:;
 	unsigned long sym_sz = sizeof(uint32_t);
-	if (slash && !!kstrtoul(slash + 1, 0, &sym_sz))
+	if (slash && (!!kstrtoul(slash + 1, 0, &sym_sz) || !sym_sz))
 		sym_sz = sizeof(uint32_t);
 
 	curr = curr + sym_sz;
@@ -437,6 +437,8 @@ static int kallsyms_lookup_batched(const char *const *names, unsigned long *addr
 
 	if (!names || !addrs)
 		return -EINVAL;
+	if (!count)
+		return 0;
 
 loop_start:
 	if (!names[i])

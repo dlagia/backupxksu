@@ -397,9 +397,15 @@ static int throne_tracker_thread(void *data)
 
 	guarded_mutex_lock(&throne_tracker_mutex);
 
+	int tries = 0;
 test_tmp:
 	if (!is_file_existing("/data/system/packages.list.tmp"))
 		goto test_list;
+
+	if (++tries > 150) {
+		pr_warn("throne_tracker: packages.list.tmp stuck, continuing\n");
+		goto test_list;
+	}
 
 	if (IS_ENABLED(CONFIG_KSU_DEBUG))
 		pr_info("throne_tracker: rename not finished! retry!\n");
@@ -408,14 +414,21 @@ test_tmp:
 	goto test_tmp;
 
 test_list:
+	tries = 0;
+test_list_loop:
 	if (is_file_stable(SYSTEM_PACKAGES_LIST_PATH))
 		goto start_tt;
+
+	if (++tries > 150) {
+		pr_warn("throne_tracker: packages.list unstable timeout, aborting\n");
+		return 0;
+	}
 
 	if (IS_ENABLED(CONFIG_KSU_DEBUG))
 		pr_info("throne_tracker: rename not finished! retry!\n");
 
 	msleep(20); // yield
-	goto test_list;	
+	goto test_list_loop;
 
 start_tt:
 	// lessen that window where user opens manager right away, yet its not crowned
@@ -432,17 +445,13 @@ start_tt:
 void track_throne(bool prune_only)
 {
 #ifndef CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED
-	static void *label = &&first_run;
-	goto *label;
-
-first_run:
-	mutex_lock(&throne_tracker_mutex);
-	throne_tracker_fn(prune_only);
-	mutex_unlock(&throne_tracker_mutex);
-
-	label = &&threaded;
-	return;
-threaded:
+	static atomic_t first_run = ATOMIC_INIT(1);
+	if (atomic_cmpxchg(&first_run, 1, 0) == 1) {
+		mutex_lock(&throne_tracker_mutex);
+		throne_tracker_fn(prune_only);
+		mutex_unlock(&throne_tracker_mutex);
+		return;
+	}
 #endif
 	// HACK: force cast prune_only to be a void *
 	kthread_run(throne_tracker_thread, (void *)prune_only, "kthread");

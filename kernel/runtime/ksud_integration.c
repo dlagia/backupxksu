@@ -81,13 +81,14 @@ static void load_module_rc_once(void)
 	const char *path = NULL;
 	loff_t pos = 0;
 	ssize_t r;
-	size_t fsize;
+	loff_t fsize;
 	const struct cred *old_cred;
 
 	if (loaded)
 		return;
 	loaded = true;
- 
+	module_rc_len = 0;
+
 	old_cred = override_creds(ksu_cred);
 
 	f = open_module_rc(&path);
@@ -102,19 +103,23 @@ static void load_module_rc_once(void)
 	}
 
 	fsize = i_size_read(file_inode(f));
-	if (fsize == 0) {
+	if (fsize <= 0) {
 		pr_warn("module rc: skip empty module rc\n");
 		goto out_close_file;
 	}
+	if (fsize > MODULE_RC_MAX) {
+		pr_warn("module rc: %s truncated from %lld to %d\n", path, fsize, MODULE_RC_MAX);
+		fsize = MODULE_RC_MAX;
+	}
 
-	module_rc_buf = kvmalloc(fsize, GFP_KERNEL);
+	module_rc_buf = kvmalloc((size_t)fsize, GFP_KERNEL);
 	if (!module_rc_buf) {
-		pr_err("module rc: alloc %zu failed\n", fsize);
+		pr_err("module rc: alloc %lld failed\n", fsize);
 		goto out_close_file;
 	}
 
-	r = kernel_read(f, module_rc_buf, fsize, &pos);
- 
+	r = kernel_read(f, module_rc_buf, (size_t)fsize, &pos);
+
 	if (r <= 0) {
 		pr_err("module rc: read failed: %zd\n", r);
 		kvfree(module_rc_buf);
@@ -122,7 +127,7 @@ static void load_module_rc_once(void)
 		goto out_close_file;
 	}
 
-	module_rc_len = r;
+	module_rc_len = (size_t)r;
 	pr_info("module rc: loaded %zu bytes from %s\n", module_rc_len, path);
 
 out_close_file:
@@ -212,7 +217,7 @@ append_ksu_rc:
 	}
 
 append_module_rc:
-	if (module_rc_pos < module_rc_len && (size_t)ret < count) {
+	if (module_rc_buf && module_rc_pos < module_rc_len && (size_t)ret < count) {
 		append_count = module_rc_len - module_rc_pos;
 		if (append_count > count - ret)
 			append_count = count - ret;
@@ -268,7 +273,7 @@ append_ksu_rc:
 	}
 
 append_module_rc:
-	if (module_rc_pos < module_rc_len) {
+	if (module_rc_buf && module_rc_pos < module_rc_len) {
 		append_count = copy_to_iter(module_rc_buf + module_rc_pos, module_rc_len - module_rc_pos, to);
 		if (!append_count) {
 			pr_info("read_iter_proxy: module append error, appended %zd\n", module_rc_pos);
@@ -678,10 +683,10 @@ static void stop_init_rc_hook()
 
 static void ksu_stop_input_hook_runtime()
 {
-	if (!ksu_input_hook) { return; }
-	ksu_input_hook = false;
+	if (!__atomic_exchange_n(&ksu_input_hook, false, __ATOMIC_ACQ_REL))
+		return;
 	pr_info("stop input_hook\n");
-	
+
 	vol_detector_exit();
 }
 

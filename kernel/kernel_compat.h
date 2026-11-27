@@ -146,11 +146,18 @@ static __always_inline long ksu_copy_from_user_nofault(void *dst, const void __u
 	mm_segment_t old_fs = get_fs();
 	set_fs(USER_DS);
 
-	/**
-	 * normally theres an access_ok check here
-	 * but for what we use it, it will always be true. 
-	 * we skip it.
-	 */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
+	if (unlikely(!access_ok(VERIFY_READ, src, size))) {
+		set_fs(old_fs);
+		return -EFAULT;
+	}
+#else
+	if (unlikely(!access_ok(src, size))) {
+		set_fs(old_fs);
+		return -EFAULT;
+	}
+#endif
+
 	pagefault_disable();
 	long ret = __copy_from_user_inatomic(dst, src, size);
 	pagefault_enable();
@@ -174,25 +181,6 @@ static __always_inline long copy_from_user_retry(void *to, const void __user *fr
 	return copy_from_user(to, from, count);
 }
 #define copy_from_user copy_from_user_retry
-
-/**
- * memmove_user(): memmove user memory through a temp buffer
- * return: 0 on success
- */
-static __always_inline long memmove_user(void __user *dst, const void __user *src, size_t count)
-{
-	char *buf __offstack_flags(count, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	if (!!copy_from_user(buf, src, count))
-		return -EFAULT;
-
-	if (!!copy_to_user(dst, buf, count))
-		return -EFAULT;
-
-	return 0;
-}
 
 #ifdef TIF_SECCOMP
 #define ksu_is_seccomp_enabled() test_thread_flag(TIF_SECCOMP)

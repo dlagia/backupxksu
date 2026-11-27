@@ -274,19 +274,6 @@ typedef typeof(nullptr) nullptr_t;
 #define __overloaded
 
 /**
- * __overloadable
- * now this is an actual thing, however, Clang only.
- * this enables Cpp-like fn overloading (same fn names, compiler resolved)
- * so you also get Cpp symbol mangling, c++filt is your friend.
- * no gcc equivalent.
- */
-#if defined(__clang__)
-#define __overloadable	__attribute__((overlodable))
-#else
-#define __overloadable
-#endif
-
-/**
  * static_assert is C23
  * this has an alternative available on C11 capable compilers.
  * ref: https://elixir.bootlin.com/linux/v5.1/source/include/linux/build_bug.h
@@ -393,7 +380,6 @@ static __nocfi __always_inline void *memset_explicit(void *s, int c, size_t coun
 #define KSU_HAS_INT128
 typedef __int128 int128_t;
 typedef unsigned __int128 uint128_t;
-#define make128const(hi,lo) ((((int128_t)hi << 64) | lo))
 #endif
 
 /**

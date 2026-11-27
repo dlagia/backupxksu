@@ -273,7 +273,7 @@ static void ksu_decide_setprocattr(bool sh_hooked)
 
 #undef INODE_SETXATTR_TYPE_idmap
 #undef INODE_SETXATTR_TYPE_userns
-#undef INODE_SETXATTR_TYPE_idmap
+#undef INODE_SETXATTR_TYPE_legacy
 #undef ksu_inode_setxattr_overloaded
 
 #undef SETPROCATTR_TYPE_lsmid

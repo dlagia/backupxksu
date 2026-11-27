@@ -204,13 +204,10 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
 			if (db->te_avtab.nel > 0)
 				db->te_avtab.nel--;
 
-			if ((n->key.specified & AVTAB_XPERMS) && n->datum.u.xperms) {
-				shrink_size += sizeof(u8) + sizeof(u8) + sizeof(u32) * ARRAY_SIZE(n->datum.u.xperms->perms.p);
-			}
 			if (n->key.specified & AVTAB_XPERMS)
 				// specified and driver are u8, perms.p holds 8 u32s
 				shrink_size += sizeof(n->datum.u.xperms->specified) + sizeof(n->datum.u.xperms->driver) + sizeof(n->datum.u.xperms->perms.p);
-			else 
+			else
 				// data is u32
 				shrink_size += sizeof(n->datum.u.data);
 			n->next = NULL;
@@ -743,6 +740,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 					    GFP_KERNEL);
 	if (!type) {
 		pr_err("add_type: alloc type_datum failed.\n");
+		db->p_types.nprim--;
 		return false;
 	}
 
@@ -753,11 +751,16 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	char *key = kstrdup(type_name, GFP_KERNEL);
 	if (!key) {
 		pr_err("add_type: alloc key failed.\n");
+		kfree(type);
+		db->p_types.nprim--;
 		return false;
 	}
 
 	if (symtab_insert(&db->p_types, key, type)) {
 		pr_err("add_type: insert symtab failed.\n");
+		kfree(key);
+		kfree(type);
+		db->p_types.nprim--;
 		return false;
 	}
 
@@ -912,27 +915,27 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	struct flex_array *new_type_attr_map_array =
 		flex_array_alloc(sizeof(struct ebitmap), db->p_types.nprim,
 				 GFP_KERNEL | __GFP_ZERO);
-
-	struct flex_array *new_type_val_to_struct =
-		flex_array_alloc(sizeof(struct type_datum *), db->p_types.nprim,
-				 GFP_KERNEL | __GFP_ZERO);
-
-	struct flex_array *new_val_to_name_types =
-		flex_array_alloc(sizeof(char *), db->symtab[SYM_TYPES].nprim,
-				 GFP_KERNEL | __GFP_ZERO);
-
 	if (!new_type_attr_map_array) {
 		pr_err("add_type: alloc type_attr_map_array failed\n");
 		return false;
 	}
 
+	struct flex_array *new_type_val_to_struct =
+		flex_array_alloc(sizeof(struct type_datum *), db->p_types.nprim,
+				 GFP_KERNEL | __GFP_ZERO);
 	if (!new_type_val_to_struct) {
 		pr_err("add_type: alloc type_val_to_struct failed\n");
+		flex_array_free(new_type_attr_map_array);
 		return false;
 	}
 
+	struct flex_array *new_val_to_name_types =
+		flex_array_alloc(sizeof(char *), db->symtab[SYM_TYPES].nprim,
+				 GFP_KERNEL | __GFP_ZERO);
 	if (!new_val_to_name_types) {
 		pr_err("add_type: alloc val_to_name failed\n");
+		flex_array_free(new_type_val_to_struct);
+		flex_array_free(new_type_attr_map_array);
 		return false;
 	}
 
@@ -940,20 +943,20 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	if (flex_array_prealloc(new_type_attr_map_array, 0, db->p_types.nprim,
 				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc type_attr_map_array failed\n");
-		return false;
+		goto err_free_fa;
 	}
 
 	if (flex_array_prealloc(new_type_val_to_struct, 0, db->p_types.nprim,
 				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc type_val_to_struct_array failed\n");
-		return false;
+		goto err_free_fa;
 	}
 
 	if (flex_array_prealloc(new_val_to_name_types, 0,
 				db->symtab[SYM_TYPES].nprim,
 				GFP_KERNEL | __GFP_ZERO)) {
 		pr_err("add_type: prealloc val_to_name_types failed\n");
-		return false;
+		goto err_free_fa;
 	}
 
 	int j;
@@ -973,7 +976,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 					   GFP_KERNEL | __GFP_ZERO);
 	}
 
-	for (j = 0; j < db->symtab[SYM_TYPES].nprim; j++) {
+	for (j = 0; j < db->sym_val_to_name[SYM_TYPES]->total_nr_elements; j++) {
 		old_elem =
 			flex_array_get_ptr(db->sym_val_to_name[SYM_TYPES], j);
 		if (old_elem)
@@ -1017,6 +1020,12 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 				1);
 	}
 	return true;
+
+err_free_fa:
+	flex_array_free(new_val_to_name_types);
+	flex_array_free(new_type_val_to_struct);
+	flex_array_free(new_type_attr_map_array);
+	return false;
 #endif
 
 #else

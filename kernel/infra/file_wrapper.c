@@ -587,6 +587,9 @@ int ksu_install_file_wrapper(int fd)
 		ret = PTR_ERR(wrapper_file);
 		goto out_release_wrapper;
 	}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
+	wrapper_file->f_mode |= orig_file->f_mode & (FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE);
+#endif
 
 	// Now do magic on inode and dentry.
 	// It should be safe to modify them since the file hasn't been published.

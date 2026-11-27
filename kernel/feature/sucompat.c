@@ -15,12 +15,6 @@ static char __user *sh_user_path(void)
 	return userspace_stack_buffer(sh_path, sizeof(sh_path));
 }
 
-static char __user *ksud_user_path(void)
-{
-	constexpr char ksud_path[16] = KSUD_PATH;
-	return userspace_stack_buffer(ksud_path, sizeof(ksud_path));
-}
-
 #if !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && defined(KSU_CAN_USE_JUMP_LABEL)
 DEFINE_STATIC_KEY_TRUE(ksu_sucompat_key);
 static inline void ksu_sucompat_enable_branch()
@@ -112,11 +106,9 @@ uid_check:
 #endif /* default behavior */
 #endif /* ! CONFIG_KSU_ENABLE_FULL_UID_CHECKS */
 check_ptr:
-	assume(!!ptr_to_check);
 	if (unlikely(!ptr_to_check))
 		return false;
 
-	assume_dereferenceable((void *)ptr_to_check, sizeof(uintptr_t));
 	if (unlikely(!*ptr_to_check))
 		return false;
 
@@ -304,30 +296,31 @@ ksyscall_exec:;
 #endif
 }
 
-static __always_inline void ksu_sucompat_user_execve(const char __user **filename_user, void *restrict argv, void *restrict envp, const char *syscall_name)
+static __always_inline int ksu_sucompat_user_execve(const char __user **filename_user, void *restrict argv, void *restrict envp, const char *syscall_name)
 {
 	ksu_adb_root_execve(nullptr, filename_user, envp);
-	ksu_preinit_execve(nullptr, filename_user, argv, envp);
+	if (unlikely(ksu_preinit_execve(nullptr, filename_user, argv, envp)))
+		return 1;
 
 	if (!is_su_allowed((const void **)filename_user))
-		return;
+		return 0;
 
 	ksu_sulog_emit_sucompat_pre(nullptr, *filename_user, argv);
 	if (!is_user_filename_su(filename_user))
-		return;
+		return 0;
 
 	if (!!escape_with_root_profile())
-		return;
+		return 0;
 
 	write_sulog('x');
 	ksu_sulog_emit_sucompat_post(nullptr, *filename_user, argv);
 	if (!ksyscall_execve_ksud(syscall_name, argv, envp))
-		return;
+		return 1;
 
 	// failure path
 	pr_info("su_compat: %s su->sh!%s\n", syscall_name, (is_compat_task()) ? " [compat]" : "" );
 	*filename_user = sh_user_path();
-	return;
+	return 0;
 }
 
 static __always_inline void ksu_sucompat_user_common(const char __user **filename_user, const char *syscall_name)
@@ -365,15 +358,13 @@ SUCOMPAT_HOOK_TYPE ksu_handle_stat(int *dfd, const char __user **filename_user, 
 // sys_execve, compat_sys_execve
 SUCOMPAT_HOOK_TYPE ksu_handle_sys_execve(const char __user **filename_user, void *argv, void *envp)
 {
-	ksu_sucompat_user_execve(filename_user, argv, envp, "sys_execve");
-	return 0;
+	return ksu_sucompat_user_execve(filename_user, argv, envp, "sys_execve");
 }
 
 // sys_execveat, compat_sys_execveat
 SUCOMPAT_HOOK_TYPE ksu_handle_sys_execveat(int *fd, const char __user **filename_user, void *argv, void *envp, int *flags)
 {
-	ksu_sucompat_user_execve(filename_user, argv, envp, "sys_execveat");
-	return 0;
+	return ksu_sucompat_user_execve(filename_user, argv, envp, "sys_execveat");
 }
 
 static __always_inline bool is_kernel_filename_su(const char **filename)
@@ -396,7 +387,7 @@ static __always_inline bool is_kernel_filename_su(const char **filename)
 	return true;
 }
 
-static __always_inline void ksu_sucompat_kernel_execve(int *restrict fd, void **restrict filename_ptr, void *restrict argv, void *restrict envp, int *restrict flags, const char *function_name)
+static __always_inline int ksu_sucompat_kernel_execve(int *restrict fd, void **restrict filename_ptr, void *restrict argv, void *restrict envp, int *restrict flags, const char *function_name)
 {
 	// compat and native are unionized
 	struct user_arg_ptr *k_argv = (struct user_arg_ptr *)argv;
@@ -406,35 +397,36 @@ static __always_inline void ksu_sucompat_kernel_execve(int *restrict fd, void **
 
 	ksu_adb_root_execve(filename_ptr, nullptr, u_envp);
 #if !defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK)
-	ksu_preinit_execve(filename_ptr, nullptr, u_argv, u_envp);
+	if (unlikely(ksu_preinit_execve(filename_ptr, nullptr, u_argv, u_envp)))
+		return 1;
 #endif // we defer hooking on branch link it should be caught by sys_execve first
 
 	if (!is_su_allowed((const void **)filename_ptr))
-		return;
+		return 0;
 
 	if (!!fd && fd != (int *)AT_FDCWD && *fd != AT_FDCWD)
-		return;
+		return 0;
 
 	if (!!flags && !!*flags)
-		return;
+		return 0;
 
 	ksu_sulog_emit_sucompat_pre(*filename_ptr, nullptr, u_argv);
 	if (!is_kernel_filename_su((const char **)filename_ptr))
-		return;
+		return 0;
 
 	if (!!escape_with_root_profile())
-		return;
+		return 0;
 
 	write_sulog('x');
 	ksu_sulog_emit_sucompat_post(*filename_ptr, nullptr, u_argv);
 	if (!ksyscall_execve_ksud(function_name, u_argv, u_envp))
-		return;
+		return 1;
 
 	// failure path
 	pr_info("su_compat: %s su->sh!%s\n", function_name, (is_compat_task()) ? " [compat]" : "" );
 	constexpr char sh[16] = SH_PATH;
 	memcpy_inline(*filename_ptr, sh, sizeof(sh));
-	return;
+	return 0;
 }
 
 struct filename; // take note: struct filename *filename, for do_execveat_common / do_execve_common on >= 3.14
@@ -450,15 +442,13 @@ SUCOMPAT_HOOK_TYPE ksu_handle_execveat(int *fd, struct filename **filename_ptr, 
 
 	// first member of struct filename is char *name.
 	// char *filename = *(char **)struct_filename;
-	ksu_sucompat_kernel_execve(fd, (void **)struct_filename, argv, envp, flags, "do_execveat_common");
-	return 0;
+	return ksu_sucompat_kernel_execve(fd, (void **)struct_filename, argv, envp, flags, "do_execveat_common");
 }
 
 // take note: char *filename, for do_execve_common on < 3.14
 SUCOMPAT_HOOK_TYPE ksu_legacy_execve_sucompat(const char **filename_ptr, void *argv, void *envp)
 {
-	ksu_sucompat_kernel_execve((int *)AT_FDCWD, (void **)filename_ptr, argv, envp, nullptr, "do_execve_common");
-	return 0;
+	return ksu_sucompat_kernel_execve((int *)AT_FDCWD, (void **)filename_ptr, argv, envp, nullptr, "do_execve_common");
 }
 
 #ifdef CONFIG_KSU_TAMPER_SYSCALL_TABLE
@@ -501,7 +491,7 @@ static int su_compat_feature_set(u64 value)
 
 	if (enable == ksu_su_compat_enabled) {
 		pr_info("su_compat: no need to change\n");
-	return 0;
+		return 0;
 	}
 
 	if (enable) {
