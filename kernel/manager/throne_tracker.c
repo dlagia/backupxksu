@@ -327,35 +327,39 @@ static void throne_tracker_fn(bool prune_only)
 		goto prune;
 
 	// first, check if manager_uid exist!
-	uid_t manager_package_uid = KSU_INVALID_APPID;
+	// scan all matching entries so an unverified extra package cannot invalidate a crowned manager
+	bool crowned_present = false;
+	bool any_candidate = false;
+	uid_t crowned_appid = ksu_is_manager_appid_valid() ? ksu_get_manager_appid() : KSU_INVALID_APPID;
 	bool need_rescan = false;
 	list_for_each_entry (np, &uid_list, list) {
 		if (test_extra_pkgs(np->package) || strcmp(np->package, KSU_PACKAGE_NAME) == 0) {
-			manager_package_uid = np->uid;
-			break;
+			any_candidate = true;
+			if (crowned_appid != KSU_INVALID_APPID && np->uid == crowned_appid) {
+				crowned_present = true;
+				break;
+			}
 		}
 	}
 
-	if (manager_package_uid == KSU_INVALID_APPID) {
+	if (!any_candidate) {
 		cached_manager_apk_path[0] = 0;
 		if (ksu_is_manager_appid_valid()) {
 			pr_info("manager is uninstalled, invalidate it!\n");
 			ksu_invalidate_manager_uid();
 			goto prune;
 		}
+	} else if (crowned_present) {
+		// uid unchanged, skip
+		pr_info("manager uid unchanged, skip search!\n");
 	} else {
-		if (!ksu_is_manager_appid_valid()) {
-			need_rescan = true;
-		} else if (unlikely(np->uid != ksu_get_manager_appid())) {
+		if (ksu_is_manager_appid_valid()) {
 			// this should not happen in normal android system
 			pr_info("manager uid changed, invalidate it!\n");
 			cached_manager_apk_path[0] = 0;
 			ksu_invalidate_manager_uid();
-			need_rescan = true;
-		} else {
-			// uid unchanged, skip
-			pr_info("manager uid unchanged, skip search!\n");
 		}
+		need_rescan = true;
 	}
 
 	if (need_rescan) {

@@ -480,22 +480,30 @@ void ksu_load_allow_list()
 	static const size_t kAppProfileSizePreV4 = 776;
 	app_profile_size = version < KSU_APP_PROFILE_VER ? kAppProfileSizePreV4 : sizeof(struct app_profile);
 
-	while (true) {
-		struct app_profile profile = { 0 };
-
-		ret = kernel_read(fp, &profile, app_profile_size, &off);
-
-		if (ret != app_profile_size) {
-			if (ret != 0)
-				pr_info("load_allow_list read err: %zd\n", ret);
-			break;
+	{
+		struct app_profile *profile __zoffstack(sizeof(*profile));
+		if (!profile) {
+			pr_err("load_allow_list: alloc app_profile failed\n");
+			goto exit;
 		}
 
-		migrate_profile(version, &profile);
+		while (true) {
+			memset(profile, 0, sizeof(*profile));
 
-		pr_info("load_allow_uid, name: %.*s, uid: %d, allow: %d\n", (int)sizeof(profile.key) - 1, profile.key,
-				profile.curr_uid, profile.allow_su);
-		ksu_set_app_profile(&profile);
+			ret = kernel_read(fp, profile, app_profile_size, &off);
+
+			if (ret != app_profile_size) {
+				if (ret != 0)
+					pr_info("load_allow_list read err: %zd\n", ret);
+				break;
+			}
+
+			migrate_profile(version, profile);
+
+			pr_info("load_allow_uid, name: %.*s, uid: %d, allow: %d\n", (int)sizeof(profile->key) - 1, profile->key,
+					profile->curr_uid, profile->allow_su);
+			ksu_set_app_profile(profile);
+		}
 	}
 	filp_close(fp, 0);
 	if (version < KSU_APP_PROFILE_VER)
