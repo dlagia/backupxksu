@@ -179,8 +179,13 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
     }
 
     auto cls = env->FindClass("me/weishu/kernelsu/Natives$Profile");
+    if (!cls) return nullptr;
     auto constructor = env->GetMethodID(cls, "<init>", "()V");
-    auto obj = env->NewObject(cls, constructor);
+    auto obj = constructor ? env->NewObject(cls, constructor) : nullptr;
+    if (!obj || env->ExceptionCheck()) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
     auto keyField = env->GetFieldID(cls, "name", "Ljava/lang/String;");
     auto currentUidField = env->GetFieldID(cls, "currentUid", "I");
     auto allowSuField = env->GetFieldID(cls, "allowSu", "Z");
@@ -200,7 +205,11 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
     auto umountModulesField = env->GetFieldID(cls, "umountModules", "Z");
 
     profile.key[sizeof(profile.key) - 1] = '\0';
-    env->SetObjectField(obj, keyField, env->NewStringUTF(profile.key));
+    auto keyStr = env->NewStringUTF(profile.key);
+    if (keyStr) {
+        env->SetObjectField(obj, keyField, keyStr);
+        env->DeleteLocalRef(keyStr);
+    }
     env->SetIntField(obj, currentUidField, profile.curr_uid);
 
     if (useDefaultProfile) {
@@ -212,6 +221,7 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
         // non root use default = true
         env->SetBooleanField(obj, allowSuField, false);
         env->SetBooleanField(obj, nonRootUseDefaultField, true);
+        env->DeleteLocalRef(cls);
 
         return obj;
     }
@@ -268,6 +278,7 @@ Java_me_weishu_kernelsu_Natives_getAppProfile(JNIEnv *env, jobject, jstring pkg,
         env->SetBooleanField(obj, umountModulesField, profile.nrp_config.profile.umount_modules);
     }
 
+    env->DeleteLocalRef(cls);
     return obj;
 }
 

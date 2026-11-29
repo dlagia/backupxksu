@@ -197,7 +197,7 @@ def main() -> int:
         )
         return 1
 
-    output_path.write_text(rendered, encoding="utf-8")
+    output_path.write_text(rendered, encoding="utf-8", newline="\n")
     print(f"wrote {output_path}")
     return 0
 

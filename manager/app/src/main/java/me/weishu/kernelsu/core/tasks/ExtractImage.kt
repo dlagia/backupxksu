@@ -4,6 +4,7 @@ import me.weishu.kernelsu.core.utils.DataSourceChannel
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipFile
 import org.apache.commons.compress.archivers.zip.ZipMethod
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -157,8 +158,14 @@ class ExtractImage(
                     StandardOpenOption.TRUNCATE_EXISTING
                 ).use { fileChannel ->
                     val mapped = fileChannel.map(FileChannel.MapMode.READ_WRITE, 0, entry.size)
-                    val sourceChannel = channel.slice(entry.dataOffset, entry.size)
-                    sourceChannel.read(mapped)
+                    channel.slice(entry.dataOffset, entry.size).use { sourceChannel ->
+                        while (mapped.hasRemaining()) {
+                            val read = sourceChannel.read(mapped)
+                            if (read <= 0) {
+                                throw EOFException("Unexpected EOF while reading ${entry.name}")
+                            }
+                        }
+                    }
                 }
             }
 

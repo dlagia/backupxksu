@@ -54,7 +54,7 @@ static inline int scan_driver_fd() {
         const char *base = strrchr(target, '/');
         base = base ? base + 1 : target;
 
-        if (strstr(base, kName)) {
+        if (strcmp(target, "anon_inode:[ksu_driver]") == 0 || strcmp(base, kName) == 0) {
             found = (int)fd_long;
             break;
         }

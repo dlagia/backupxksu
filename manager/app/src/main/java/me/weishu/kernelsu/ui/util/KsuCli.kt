@@ -77,7 +77,10 @@ fun Uri.getFileName(context: Context): String? {
     val cursor: Cursor? = contentResolver.query(this, null, null, null, null)
     cursor?.use {
         if (it.moveToFirst()) {
-            fileName = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+            val idx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) {
+                fileName = it.getString(idx)
+            }
         }
     }
     return fileName
@@ -120,14 +123,14 @@ fun execKsud(args: String, newShell: Boolean = false, globalMnt: Boolean = false
 suspend fun getFeatureStatus(feature: String): String = withContext(Dispatchers.IO) {
     val shell = getRootShell()
     val out = shell.newJob()
-        .add("${getKsuDaemonPath()} feature check $feature").to(ArrayList<String>(), null).exec().out
+        .add("${getKsuDaemonPath()} feature check ${feature.shellQuote()}").to(ArrayList<String>(), null).exec().out
     out.firstOrNull()?.trim().orEmpty()
 }
 
-suspend fun getFeaturePersistValue(feature: String): Long? = readFeatureValue("--config $feature")
+suspend fun getFeaturePersistValue(feature: String): Long? = readFeatureValue("--config ${feature.shellQuote()}")
 
 // Current value in kernel
-suspend fun getFeatureValue(feature: String): Long? = readFeatureValue(feature)
+suspend fun getFeatureValue(feature: String): Long? = readFeatureValue(feature.shellQuote())
 
 private suspend fun readFeatureValue(args: String): Long? = withContext(Dispatchers.IO) {
     val shell = getRootShell()
@@ -244,7 +247,7 @@ fun flashModule(
             onStderr(message)
             return FlashResult(1, message, false)
         }
-        val cmd = "module install ${file.absolutePath}"
+        val cmd = "module install ${file.absolutePath.shellQuote()}"
         val result = flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
         Log.i("KernelSU", "install module $uri result: $result")
         return FlashResult(result, result.isSuccess && moduleNeedsReboot(file))
@@ -259,7 +262,9 @@ private val MODULE_ID_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9._-]+$")
 private fun moduleNeedsReboot(zip: File): Boolean {
     val id = runCatching {
         ZipFile(zip).use { archive ->
-            val entry = archive.getEntry("module.prop") ?: return@use null
+            val entry = archive.getEntry("module.prop")
+                ?: archive.getEntry("./module.prop")
+                ?: return@use null
             archive.getInputStream(entry).bufferedReader().useLines { lines ->
                 lines.map { it.trim() }.firstOrNull { it.startsWith("id=") }?.substringAfter('=')?.trim()
             }
@@ -400,42 +405,45 @@ fun installBoot(
         }
     }
 
-    var cmd = "boot-patch"
+    var lkmFile: File? = null
+    val result = try {
+        var cmd = "boot-patch"
 
-    cmd += if (bootFile == null) {
-        // no boot.img, use -f to flash
-        " -f"
-    } else {
-        " -b ${bootFile.absolutePath.shellQuote()}"
+        cmd += if (bootFile == null) {
+            // no boot.img, use -f to flash
+            " -f"
+        } else {
+            " -b ${bootFile.absolutePath.shellQuote()}"
+        }
+        cmd += bootPatchFlags(allowShell, enableAdb, forceBackup)
+
+        if (ota) {
+            cmd += " -u"
+        }
+
+        lkmFile = writeLkmFile(lkm)
+        if (lkmFile != null) {
+            cmd += " -m ${lkmFile.absolutePath.shellQuote()}"
+        } else if (lkm is LkmSelection.KmiString) {
+            cmd += " --kmi ${lkm.value.shellQuote()}"
+        }
+
+        if (bootFile != null) {
+            val downloadsDir =
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            cmd += " -o ${downloadsDir.absolutePath.shellQuote()}"
+        }
+
+        partition?.let { part ->
+            cmd += " --partition ${part.shellQuote()}"
+        }
+
+        flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
+    } finally {
+        bootFile?.delete()
+        lkmFile?.delete()
     }
-    cmd += bootPatchFlags(allowShell, enableAdb, forceBackup)
-
-    if (ota) {
-        cmd += " -u"
-    }
-
-    val lkmFile = writeLkmFile(lkm)
-    if (lkmFile != null) {
-        cmd += " -m ${lkmFile.absolutePath.shellQuote()}"
-    } else if (lkm is LkmSelection.KmiString) {
-        cmd += " --kmi ${lkm.value.shellQuote()}"
-    }
-
-    if (bootFile != null) {
-        val downloadsDir =
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        cmd += " -o ${downloadsDir.absolutePath.shellQuote()}"
-    }
-
-    partition?.let { part ->
-        cmd += " --partition ${part.shellQuote()}"
-    }
-
-    val result = flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
     Log.i("KernelSU", "install boot result: ${result.isSuccess}")
-
-    bootFile?.delete()
-    lkmFile?.delete()
 
     // if boot uri is empty, it is direct install, when success, we should show reboot button
     val showReboot = bootUri == null && result.isSuccess // we create a temporary val here, to avoid calc showReboot double
@@ -505,25 +513,29 @@ fun downloadBoot(
         return FlashResult(-1, "Failed to determine KMI from the package", false)
     }
 
-    var cmd = "${getKsuDaemonPath()} boot-patch -b ${bootFile.absolutePath.shellQuote()}"
-    cmd += bootPatchFlags(allowShell, enableAdb, forceBackup)
+    var lkmFile: File? = null
+    val result = try {
+        var cmd = "${getKsuDaemonPath()} boot-patch -b ${bootFile.absolutePath.shellQuote()}"
+        cmd += bootPatchFlags(allowShell, enableAdb, forceBackup)
 
-    val lkmFile = writeLkmFile(lkm)
-    if (lkmFile != null) {
-        cmd += " -m ${lkmFile.absolutePath.shellQuote()}"
-    } else if (lkm is LkmSelection.KmiString) {
-        cmd += " --kmi ${lkm.value.shellQuote()}"
+        lkmFile = writeLkmFile(lkm)
+        if (lkmFile != null) {
+            cmd += " -m ${lkmFile.absolutePath.shellQuote()}"
+        } else if (lkm is LkmSelection.KmiString) {
+            cmd += " --kmi ${lkm.value.shellQuote()}"
+        }
+        if (autoKmi != null) cmd += " --kmi ${autoKmi.shellQuote()}"
+        cmd += " --partition ${partition.shellQuote()}"
+        // ksud defaults to cwd, which is read-only in the su session; use Downloads.
+        val downloadsDir =
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        cmd += " -o ${downloadsDir.absolutePath.shellQuote()}"
+
+        flashWithIO(cmd, onStdout, onStderr)
+    } finally {
+        lkmFile?.delete()
+        bootFile.delete()
     }
-    if (autoKmi != null) cmd += " --kmi ${autoKmi.shellQuote()}"
-    cmd += " --partition ${partition.shellQuote()}"
-    // ksud defaults to cwd, which is read-only in the su session; use Downloads.
-    val downloadsDir =
-        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-    cmd += " -o ${downloadsDir.absolutePath.shellQuote()}"
-
-    val result = flashWithIO(cmd, onStdout, onStderr)
-    lkmFile?.delete()
-    bootFile.delete()
     return FlashResult(result, false)
 }
 
@@ -570,7 +582,8 @@ fun reboot(reason: String = "") {
         // KEYCODE_POWER = 26, hide incorrect "Factory data reset" message
         ShellUtils.fastCmd(shell, "/system/bin/input keyevent 26")
     }
-    ShellUtils.fastCmd(shell, "/system/bin/svc power reboot $reason || /system/bin/reboot $reason")
+    val arg = if (reason.isNotEmpty()) " ${reason.shellQuote()}" else ""
+    ShellUtils.fastCmd(shell, "/system/bin/svc power reboot$arg || /system/bin/reboot$arg")
 }
 
 fun rootAvailable(): Boolean {

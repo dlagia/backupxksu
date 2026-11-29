@@ -49,7 +49,41 @@ def _strip_jsonc_comments(text: str) -> str:
         else:
             out.append(ch)
             i += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    stripped = "".join(out)
+    # Remove trailing commas only outside string literals
+    res: List[str] = []
+    i = 0
+    m = len(stripped)
+    in_str = False
+    while i < m:
+        ch = stripped[i]
+        if in_str:
+            res.append(ch)
+            if ch == "\\" and i + 1 < m:
+                res.append(stripped[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            res.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < m and stripped[j] in " \t\r\n":
+                j += 1
+            if j < m and stripped[j] in "}]":
+                i += 1
+                continue
+            res.append(ch)
+            i += 1
+        else:
+            res.append(ch)
+            i += 1
+    return "".join(res)
 
 
 def load_jsonc(path: Path) -> dict:
@@ -540,9 +574,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    os.chdir(workspace_root())
+    orig_cwd = Path.cwd()
     parser = build_parser()
     args = parser.parse_args()
+    for attr in ("config", "keystore_path", "out_dir"):
+        val = getattr(args, attr, None)
+        if val:
+            p = Path(val).expanduser()
+            if not p.is_absolute():
+                setattr(args, attr, str((orig_cwd / p).resolve()))
+    os.chdir(workspace_root())
     try:
         return args.func(args)
     except Exception as exc:  # noqa: BLE001
