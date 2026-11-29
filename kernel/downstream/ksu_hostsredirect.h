@@ -27,7 +27,7 @@ static __always_inline void ksu_hosts_file_redirect(const char __user *filename,
 	if (likely(!ksu_kernel_umount_enabled))
 		return;
 
-	if (unlikely(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
+	if (unlikely(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_DIRECTORY)))
 		return;
 
 	alignas(8) constexpr char hf[] = "/system/etc/hosts";
@@ -105,7 +105,6 @@ asmlinkage long hook_aarch64_openat(const struct pt_regs *regs)
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return __arm64_sys_openat(regs);
 }
 
@@ -121,7 +120,6 @@ asmlinkage long hook_armeabi_openat(const struct pt_regs *regs)
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return __arm64_compat_sys_openat(regs);
 }
 #endif // KSU_HOOK_COMPAT
@@ -133,7 +131,6 @@ asmlinkage long hook_aarch64_openat(int dfd, const char __user *filename, int fl
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return sys_openat(dfd, filename, flags, mode);
 }
 
@@ -145,7 +142,6 @@ asmlinkage long hook_armeabi_openat(int dfd, const char __user *filename, int fl
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return compat_sys_openat(dfd, filename, flags, mode);
 }
 #endif // KSU_HOOK_COMPAT
@@ -160,7 +156,6 @@ asmlinkage long hook_armeabi_openat(int dfd, const char __user *filename, int fl
 	ksu_hosts_file_redirect(filename, flags, &fd);
 	if (fd != -1)
 		return fd;
-orig_fn:
 	return sys_openat(dfd, filename, flags, mode);
 }
 #endif /* ARM */

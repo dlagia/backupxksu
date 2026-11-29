@@ -267,29 +267,28 @@ static noinline uintptr_t kallsyms_lookup_hashed_name(const char *name)
 	uint64_t input_hash = chibihash64_wrapper(name);
 	struct symbol_hash_entry *entries = (struct symbol_hash_entry *)kallsyms_hash_array;
 	char symbol_buf[KSYM_SYMBOL_LEN];
+	size_t nlen = strlen(name);
 	size_t i;
 
 	for (i = 0; i < kallsyms_hash_array_entry_count; i++) {
-		if (entries[i].hash == input_hash)
-			goto found;
+		if (entries[i].hash != input_hash)
+			continue;
+
+		sprint_symbol_no_offset(symbol_buf, entries[i].addr);
+
+		// sanity check, hash collision might occur
+		if (unlikely(!strstarts(symbol_buf, name) ||
+			(symbol_buf[nlen] != '\0' && symbol_buf[nlen] != '.' && symbol_buf[nlen] != '$'))) {
+			// this is unlikely, but hell yeah lets log it if it happens
+			pr_info("%s: chibihash64 collision! name: %s symbol_buf: %s hash: 0x%llx\n", __func__, name, symbol_buf, input_hash);
+			continue;
+		}
+
+		pr_info("%s: %s hash: 0x%llx at 0x%lx\n", __func__, symbol_buf, input_hash, entries[i].addr);
+		return entries[i].addr;
 	}
 
 	pr_info("%s: not found: %s hash: 0x%llx\n", __func__, name, input_hash);
-	return 0x0;
-
-found:
-	sprint_symbol_no_offset(symbol_buf, entries[i].addr);
-
-	// sanity check, hash collision might occur
-	if (unlikely(!strstarts(symbol_buf, name)))
-		goto collision_found;
-
-	pr_info("%s: %s hash: 0x%llx at 0x%lx\n", __func__, symbol_buf, input_hash, entries[i].addr);
-	return entries[i].addr;
-
-collision_found:
-	// this is unlikely, but hell yeah lets log it if it happens
-	pr_info("%s: chibihash64 collision! name: %s symbol_buf: %s hash: 0x%llx\n", __func__, name, symbol_buf, input_hash);
 	return 0x0;
 }
 
@@ -441,7 +440,7 @@ static noinline uintptr_t kallsyms_lookup_retry_op(const char *name, int op)
 	return addr;
 
 found:;
-	char namebuf[KSYM_NAME_LEN];
+	char namebuf[KSYM_SYMBOL_LEN];
 	sprint_symbol_no_offset(namebuf, addr);
 	pr_info("kallsyms_lookup_retry: %s addr: 0x%lx \n", namebuf, addr);
 	return addr;

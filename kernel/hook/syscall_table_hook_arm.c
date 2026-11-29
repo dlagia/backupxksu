@@ -74,7 +74,8 @@ static void *armeabi_execve __read_mostly = nullptr;
 __attribute__((used))
 asmlinkage long hook_sys_execve(const char __user *filenamei, const char __user *const __user *argv, const char __user *const __user *envp, struct pt_regs *regs)
 {
-	ksu_handle_sys_execve(&filenamei, (void ***)&argv, (void ***)&envp);
+	if (unlikely(ksu_handle_sys_execve(&filenamei, (void ***)&argv, (void ***)&envp)))
+		return 0;
 	return sys_execve(filenamei, argv, envp, regs);
 }
 

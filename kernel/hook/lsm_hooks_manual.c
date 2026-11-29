@@ -59,7 +59,7 @@ int ksu_hide_setprocattr(const char *name, void *value, size_t size)
 static bool lsm_setxattr_hook __read_mostly = true;
 int ksu_hide_inode_setxattr(struct dentry *dentry, const char *name, void *value, size_t *size, int *flags)
 {
-	if (lsm_setxattr_hook)
+	if (lsm_setxattr_hook && size)
 		ksu_hide_setxattr_inline(name, value, *size);
 	return 0;
 }

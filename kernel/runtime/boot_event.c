@@ -4,11 +4,10 @@ static bool ksu_boot_completed __read_mostly = false;
 void on_post_fs_data(void)
 {
 	static bool done = false;
-	if (done) {
+	if (__atomic_exchange_n(&done, true, __ATOMIC_ACQ_REL)) {
 		pr_info("on_post_fs_data already done\n");
 		return;
 	}
-	done = true;
 	pr_info("on_post_fs_data!\n");
 
 	ksu_load_allow_list();

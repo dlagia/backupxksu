@@ -273,8 +273,8 @@ static void set_selinux_ops()
 #ifdef CONFIG_KALLSYMS
 static void print_lsm_symbol(uintptr_t sym1, uintptr_t sym2)
 {
-	char buf1[KSYM_NAME_LEN] = "(undefined)";
-	char buf2[KSYM_NAME_LEN] = "(undefined)";
+	char buf1[KSYM_SYMBOL_LEN] = "(undefined)";
+	char buf2[KSYM_SYMBOL_LEN] = "(undefined)";
 	sprint_symbol_no_offset(buf1, sym1);
 	sprint_symbol_no_offset(buf2, sym2);
 	pr_info("LSM: exchange: %s with hook: %s \n", buf1, buf2);

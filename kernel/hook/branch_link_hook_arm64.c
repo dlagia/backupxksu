@@ -205,7 +205,7 @@ __overloaded KEEP_SYMBOL_NO_TAIL int ksu_do_execve_common_char(const char *filen
 #pragma GCC diagnostic pop
 #undef KEEP_SYMBOL_NO_TAIL
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
 #define syscall_lookup(name) kallsyms_lookup_retry("__arm64_" name)
 #else
 #define syscall_lookup(name) kallsyms_lookup_retry(name)

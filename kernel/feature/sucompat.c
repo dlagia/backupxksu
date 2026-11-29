@@ -334,7 +334,9 @@ static __always_inline int ksu_sucompat_user_execve(const char __user **filename
 
 	// failure path
 	pr_info("su_compat: %s su->sh!%s\n", syscall_name, (is_compat_task()) ? " [compat]" : "" );
-	*filename_user = sh_user_path();
+	const char __user *sh_p = sh_user_path();
+	if (sh_p)
+		*filename_user = sh_p;
 	return 0;
 }
 
@@ -352,7 +354,9 @@ static __always_inline void ksu_sucompat_user_common(const char __user **filenam
 		write_sulog('s');
 
 	pr_info("su_compat: %s su->sh!%s\n", syscall_name, (is_compat_task()) ? " [compat]" : "" );
-	*filename_user = sh_user_path();
+	const char __user *sh_p = sh_user_path();
+	if (sh_p)
+		*filename_user = sh_p;
 	return;
 }
 

@@ -296,8 +296,9 @@ static noinline void do_useless_alloc(size_t sz)
 	if (sz > 256)
 		sz = 256;
 
-	volatile char *heap __zoffstack(sz * 4 + n);
-	memset_explicit(heap, s[0], sz * 4 + n);
+	volatile char *heap __offstack_flags(sz * 4 + n, GFP_NOFS | __GFP_ZERO);
+	if (heap)
+		memset_explicit(heap, s[0], sz * 4 + n);
 	memset_explicit(stack, s[1], n);
 }
 

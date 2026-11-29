@@ -60,12 +60,12 @@ nodiscard static int patch_ro_slot_vmap(uintptr_t slot_ptr, uintptr_t new_ptr)
 	uintptr_t base = addr & PAGE_MASK;
 	uintptr_t offset = addr & ~PAGE_MASK;
 
-#ifdef __pa_symbol
+#if defined(__pa_symbol) && !defined(MODULE)
 	extern char _text[], _end[];
-	struct page *page = is_vmalloc_addr((void *)base)
-		? vmalloc_to_page((void *)base)
-		: ((base >= (uintptr_t)_text && base < (uintptr_t)_end)
-			? phys_to_page(__pa_symbol((void *)base))
+	struct page *page = (base >= (uintptr_t)_text && base < (uintptr_t)_end)
+		? phys_to_page(__pa_symbol((void *)base))
+		: (is_vmalloc_addr((void *)base)
+			? vmalloc_to_page((void *)base)
 			: phys_to_page(__pa(base)));
 #else
 	struct page *page = is_vmalloc_addr((void *)base)

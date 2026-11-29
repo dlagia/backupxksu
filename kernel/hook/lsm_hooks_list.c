@@ -173,7 +173,7 @@ static int ksu_hack_lsm_slot(void *hook_head, uintptr_t *old_ptr, uintptr_t new_
 	}
 
 #if defined(CONFIG_KALLSYMS) // kallsyms strstr check
-	char symbuf[KSYM_NAME_LEN];
+	char symbuf[KSYM_SYMBOL_LEN];
 	sprint_symbol_no_offset(symbuf, current_hook);
 	if (!strstr(symbuf, hook_name)) {
 		pr_info("LSM: expected: %s on 0x%lx mismatches ksym: %s\n", hook_name, current_hook, symbuf);
@@ -228,7 +228,7 @@ start_scan:
 	if (!current_hook_fn)
 		goto increment;
 
-	char symbuf[KSYM_NAME_LEN];
+	char symbuf[KSYM_SYMBOL_LEN];
 	sprint_symbol_no_offset(symbuf, current_hook_fn);
 	if (!strstr(symbuf, hook_name))
 		goto increment;

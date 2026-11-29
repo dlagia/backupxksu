@@ -12,13 +12,4 @@ static bool allow_shell = true;
 static bool allow_shell = false;
 #endif
 
-static inline int endswith(const char *s, const char *t)
-{
-	size_t slen = strlen(s);
-	size_t tlen = strlen(t);
-	if (tlen > slen)
-		return 1;
-	return strcmp(s + slen - tlen, t);
-}
-
 #endif
