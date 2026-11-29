@@ -127,7 +127,7 @@ pub fn root_shell() -> Result<()> {
             }
         })
         .collect();
-    let program = env_args[0].clone();
+    let program = env_args.first().cloned().unwrap_or_else(|| "su".to_string());
     let mut executable: Option<String> = None;
     let mut exec_args: Option<Vec<String>> = None;
     let first_option_c = env_args
@@ -209,7 +209,7 @@ pub fn root_shell() -> Result<()> {
     );
     opts.optopt("Z", "context", "Specify the SELinux context", "CONTEXT");
 
-    let matches = match opts.parse(&args[1..]) {
+    let matches = match opts.parse(args.get(1..).unwrap_or(&[])) {
         Result::Ok(m) => m,
         Err(f) => {
             println!("{f}");

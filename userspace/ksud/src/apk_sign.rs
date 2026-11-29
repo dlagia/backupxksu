@@ -78,6 +78,7 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
 
         let id = u32::from_le_bytes(id);
         if id == 0x7109_871a_u32 {
+            ensure!(v2_signing.is_none(), "Duplicate v2 signature block found!");
             v2_signing = Some(calc_cert_sha256(&mut f, &mut size4, &mut offset)?);
         } else if id == 0xf053_68c0_u32 {
             // v3 signature scheme

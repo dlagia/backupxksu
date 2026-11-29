@@ -247,8 +247,17 @@ pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Resul
 
     if let Some(libadbroot) = libadbroot {
         ensure_dir_exists(defs::LIBRARY_DIR)?;
-        let _ = std::fs::remove_file(defs::LIBADBROOT_PATH);
-        let _ = std::fs::copy(libadbroot, defs::LIBADBROOT_PATH);
+        let tmp_path = format!("{}.tmp", defs::LIBADBROOT_PATH);
+        std::fs::copy(libadbroot, &tmp_path).with_context(|| {
+            format!(
+                "Failed to copy {} -> {tmp_path}",
+                libadbroot.display()
+            )
+        })?;
+        std::fs::rename(&tmp_path, defs::LIBADBROOT_PATH).with_context(|| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed to install {}", defs::LIBADBROOT_PATH)
+        })?;
     }
 
     if let Some(data_path) = data_path {
@@ -349,7 +358,7 @@ fn create_daemon_impl<F: FnOnce() -> Result<()>>(
             loop {
                 if libc::waitpid(pid, &raw mut status, 0) < 0 {
                     if *libc::__errno() != libc::EINTR {
-                        libc::_exit(1);
+                        bail!("waitpid error {}", std::io::Error::last_os_error());
                     }
                 } else {
                     break;

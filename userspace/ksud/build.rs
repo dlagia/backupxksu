@@ -240,6 +240,7 @@ fn main() {
             (0, "0.0.0".to_string())
         }
     };
+    println!("cargo:rerun-if-env-changed=KSU_PACKAGE_NAME");
     if env::var("KSU_PACKAGE_NAME").is_err() {
         println!("cargo:rustc-env=KSU_PACKAGE_NAME=me.weishu.kernelsu");
     }
@@ -249,6 +250,10 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set");
     if target_os == "android" {
         configure_bindgen();
-        cc::Build::new() .file("src/compat.c") .flag("-std=gnu23") .compile("compat");
+        println!("cargo:rerun-if-changed=src/compat.c");
+        cc::Build::new()
+            .file("src/compat.c")
+            .flag("-std=gnu23")
+            .compile("compat");
     }
 }

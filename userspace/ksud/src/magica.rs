@@ -65,20 +65,31 @@ fn enable_adb_root(port: u16) -> Result<()> {
         "Executing",
     )?;
 
-    // Set properties via internal API
-    rp.set("ro.debuggable", "1")
-        .context("Failed to set ro.debuggable")?;
-    info!("Executing: resetprop -n ro.debuggable 1");
-    rp.set("ro.adb.secure", "0")
-        .context("Failed to set ro.adb.secure")?;
-    info!("Executing: resetprop -n ro.adb.secure 0");
+    // Set properties via internal API (always restore 0444 permissions on error)
+    let set_res = (|| -> Result<()> {
+        rp.set("ro.debuggable", "1")
+            .context("Failed to set ro.debuggable")?;
+        info!("Executing: resetprop -n ro.debuggable 1");
+        rp.set("ro.adb.secure", "0")
+            .context("Failed to set ro.adb.secure")?;
+        info!("Executing: resetprop -n ro.adb.secure 0");
+        Ok(())
+    })();
 
-    // Restore permissions and restart adbd
-    exec_shell_commands(
+    let restore_res = exec_shell_commands(
         &[
             ("chmod", &["0444", props_serial]),
             ("chmod", &["0444", &debuggable_context]),
             ("chmod", &["0444", &adb_secure_context]),
+        ],
+        "Executing",
+    );
+    set_res?;
+    restore_res?;
+
+    // Restart adbd
+    exec_shell_commands(
+        &[
             ("setprop", &["service.adb.root", "1"]),
             ("setprop", &["service.adb.tcp.port", &port_str]),
             ("setprop", &["ctl.restart", "adbd"]),

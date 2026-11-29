@@ -336,8 +336,12 @@ pub fn exec_script_with<T: AsRef<Path>>(
             Ok(())
         })
     };
+    let script_dir = path
+        .as_ref()
+        .parent()
+        .with_context(|| format!("Invalid script path: {}", path.as_ref().display()))?;
     command
-        .current_dir(path.as_ref().parent().unwrap())
+        .current_dir(script_dir)
         .arg("sh")
         .arg(path.as_ref())
         .envs(get_common_script_envs(validated_module_id));
