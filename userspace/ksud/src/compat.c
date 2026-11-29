@@ -42,7 +42,6 @@ void compat_system_property_read_callback(const void *pi,
 #define PROP_NAME_MAX 256
 	char value[PROP_VALUE_MAX];
 	char name[PROP_NAME_MAX];
-	int serial;
 
 	int state = __atomic_load_n(&resolved, __ATOMIC_ACQUIRE);
 	if (state == 0) {
@@ -71,11 +70,11 @@ void compat_system_property_read_callback(const void *pi,
 
 	value[0] = 0;
 	name[0] = 0;
-	serial = 0;
 
 	// NOTE: make sure to check for pi, it is *'d right after
+	// __system_property_read returns value length, not property serial; pass 0 for serial
 	if (!!pi)
-		serial = __atomic_load_n(&read_fn, __ATOMIC_ACQUIRE)(pi, name, value);
+		(void)__atomic_load_n(&read_fn, __ATOMIC_ACQUIRE)(pi, name, value);
 
-	callback(cookie, name, value, (uint32_t)serial);
+	callback(cookie, name, value, 0);
 }
