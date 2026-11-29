@@ -987,7 +987,7 @@ jobs:
           DPATH_FD_NEW = "\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n\t\t\tif (IS_ERR(dpath)) {\n"
           def fix_fd(s):
               changed = False
-              if "orig_flow:" in s and FD_NEW not in s:
+              if "\norig_flow:\n" in s and FD_NEW not in s:
                   need(s, FD_OLD, 'fs/proc/fd.c', 'goto orig_flow')
                   s = s.replace(FD_OLD, FD_NEW, 1)
                   changed = True
