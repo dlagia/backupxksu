@@ -281,6 +281,10 @@ check_managed_features() {
         ui_print "! WARNING: Feature '$feature' is already MANAGED by another module"
         ui_print "!          Feature conflicts may occur!"
         ;;
+      "forced")
+        ui_print "! WARNING: Feature '$feature' is FORCED by kernel config"
+        ui_print "!          This module may not be able to override it!"
+        ;;
       "supported")
         ui_print "- Feature '$feature' is supported and available"
         ;;

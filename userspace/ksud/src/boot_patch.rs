@@ -669,12 +669,12 @@ pub fn patch(args: BootPatchArgs) -> Result<()> {
         let is_replace_kernel = kernel.is_some();
 
         if ramdisk && is_replace_kernel {
-            bail!("incompatiable option: --ramdisk and --kernel")
+            bail!("incompatible option: --ramdisk and --kernel")
         }
 
         #[cfg(target_os = "android")]
         if ramdisk && flash {
-            bail!("incompatiable option: --ramdisk and --flash")
+            bail!("incompatible option: --ramdisk and --flash")
         }
 
         if is_replace_kernel {

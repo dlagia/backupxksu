@@ -16,6 +16,7 @@ std::thread_local! {
     static SIGSYS_OCCURRED: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(not(target_arch = "arm"))]
 const SYS_SECCOMP: libc::c_int = 1;
 
 fn with_svc_call<F, R>(call: F) -> R
@@ -32,6 +33,7 @@ fn take_sigsys_occurred() -> bool {
     SIGSYS_OCCURRED.with(|occurred| occurred.replace(false))
 }
 
+#[cfg(not(target_arch = "arm"))]
 extern "C" fn sigsys_handler(
     _sig: libc::c_int,
     info: *mut libc::siginfo_t,
