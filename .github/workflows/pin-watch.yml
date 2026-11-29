@@ -202,7 +202,7 @@ jobs:
                 k_hilang=$(echo "$b_hilang" | grep -cE "$sensitif" || true)
                 hilang_baris="- commit sisi pin yang HILANG kalau dinaikkan: $mundur, file: ${n_hilang:-0}, yang sensitif: **${k_hilang:-0}**"
                 if [ "${k_hilang:-0}" -gt 0 ]; then
-                  hilang_baris="$hilang_baris ($(echo "$b_hilang" | awk -v re="$sensitif" '$0 ~ re { if (++n <= 5) printf "%s`%s`", (n>1?",":""), $0 }')"
+                  hilang_baris="$hilang_baris ($(echo "$b_hilang" | RE="$sensitif" awk '$0 ~ ENVIRON["RE"] { if (++n <= 5) printf "%s`%s`", (n>1?",":""), $0 }')"
                   if [ "$k_hilang" -gt 5 ]; then
                     hilang_baris="$hilang_baris, ... dan $((k_hilang - 5)) lagi"
                   fi
@@ -303,7 +303,7 @@ jobs:
               fi
               if [ "$kena" -gt 0 ]; then
                 printf -- '- file sensitifnya:\n'
-                printf '%s\n' "$berkas" | awk -v re="$sensitif" '$0 ~ re { if (++n <= 20) printf "  - `%s`\n", $0 }'
+                printf '%s\n' "$berkas" | RE="$sensitif" awk '$0 ~ ENVIRON["RE"] { if (++n <= 20) printf "  - `%s`\n", $0 }'
                 if [ "$kena" -gt 20 ]; then
                   printf -- '  - ... dan %s lagi (daftar dipotong di 20; lengkapnya di diff)\n' "$((kena - 20))"
                 fi

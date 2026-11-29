@@ -234,13 +234,17 @@ jobs:
             echo "DITOLAK: $BARU ada DI BELAKANG pin sekarang ($LAMA). Untuk rollback, centang paksa = true."
             exit 1
           fi
+          if [ "$STATUS" = "diverged" ] && [ "$PAKSA" != "true" ]; then
+            echo "DITOLAK: cabang diverged/force-push antara $LAMA dan $BARU. Audit dulu lalu jalankan ulang dengan paksa = true."
+            exit 1
+          fi
           if [ "$N_BERKAS" -ge 300 ] && [ "$PAKSA" != "true" ]; then
             echo "DITOLAK: daftar file terpotong di $N_BERKAS berkas. Buka https://github.com/$REPO/compare/$LAMA...$BARU lalu paksa = true bila lolos audit."
             exit 1
           fi
           if [ "$KENA" -gt 0 ]; then
             echo "File sensitif yang tersentuh:"
-            printf '%s\n' "$BERKAS" | awk -v re="$SENSITIF" '$0 ~ re { if (++n <= 20) print "  - " $0 }'
+            printf '%s\n' "$BERKAS" | RE="$SENSITIF" awk '$0 ~ ENVIRON["RE"] { if (++n <= 20) print "  - " $0 }'
             if [ "$KENA" -gt 20 ]; then
               echo "  - ... dan $((KENA - 20)) lagi"
             fi

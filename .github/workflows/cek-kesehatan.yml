@@ -37,7 +37,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          python3 -c "import yaml" 2>/dev/null || pip3 install --quiet pyyaml
+          python3 -c "import yaml" 2>/dev/null || pip3 install --quiet --break-system-packages pyyaml
 
           python3 - <<'AUDIT_PY'
           import glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, yaml
@@ -89,6 +89,7 @@ jobs:
           n_bash = 0
           n_py = 0
           n_uses = 0
+          seen_uses = {}
           for wf in wfs:
               raw = open(wf, "rb").read()
               if b"\r" in raw:
@@ -109,6 +110,9 @@ jobs:
                           n_uses += 1
                           if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$", u):
                               wf_errs.append(f"{wf}:{jname} uses tidak dipin SHA40: {u}")
+                          else:
+                              act, sha = u.rsplit("@", 1)
+                              seen_uses.setdefault(act, set()).add(sha)
                       r = step.get("run")
                       if isinstance(r, str):
                           n_bash += 1
@@ -129,6 +133,9 @@ jobs:
                       wf_errs.append(f"{wf_norm}: # TAHAN masih memotong kolom $3 (wajib $4)")
                   if "awk '{print $4}'" not in text:
                       wf_errs.append(f"{wf_norm}: # TAHAN tidak membaca kolom $4")
+          for act, shas in sorted(seen_uses.items()):
+              if len(shas) > 1:
+                  wf_errs.append(f"aksi {act} punya SHA40 berbeda antar-workflow: {sorted(shas)}")
           rec(
               "2. Audit seluruh workflow",
               len(wf_errs) == 0 and len(wfs) == 8,
@@ -249,7 +256,10 @@ jobs:
                               ("kernel/feature/selinux_hide.h", "static __always_inline bool ksu_should_destroy_context(char *str, size_t limit, const bool types_only)\n"),
                               ("kernel/feature/selinux_hide.h", "\tmemset_explicit(stack, s[1], n);\n}\n\n#endif\n"),
                               ("kernel/feature/selinux_hide.c", "\twhile (*(volatile bool *)&ksu_vfs_read_hook)\n\t\tmsleep(1000);\n"),
+                              ("kernel/feature/selinux_hide.c", "static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *value, size_t size)\n"),
+                              ("kernel/feature/selinux_hide.c", "static __always_inline int ksu_hide_setxattr_inline(const char *name, void *value, size_t size)\n"),
                               ("kernel/feature/selinux_hide_arm64.c", "static void *security_context_to_sid_core_fn __read_mostly = nullptr;\n"),
+                              ("kernel/feature/selinux_hide_arm64.c", "static inline int patch_branch_context_to_sid(void)\n"),
                               ("kernel/feature/kernel_umount.c", "\tif (!ksu_kernel_umount_enabled)\n\t\treturn 0;\n\n\t// if there isn't any module mounted, just ignore it!\n\tif (!ksu_module_mounted)\n\t\treturn 0;\n"),
                               ("kernel/feature/kernel_umount.c", "\tset_thread_flag(TIF_KSU_UNMOUNTABLE);\n"),
                               ("kernel/manager/throne_tracker.c", "\t\tmutex_lock(&throne_tracker_mutex);\n\t\tthrone_tracker_fn(prune_only);\n\t\tmutex_unlock(&throne_tracker_mutex);\n"),
@@ -260,7 +270,7 @@ jobs:
           rec(
               "4. Dry-run Najip 0002 + anchor SELinux timing",
               len(dry_errs) == 0,
-              "patch 0002 (sha256 cocok) + 8 anchor SELinux/lifecycle bersih" if not dry_errs else "; ".join(dry_errs),
+              "patch 0002 (sha256 cocok) + 11 anchor SELinux/lifecycle bersih" if not dry_errs else "; ".join(dry_errs),
           )
 
           # 5. Kelengkapan cadangan arsip-sumber
@@ -299,12 +309,13 @@ jobs:
               lassets = [a["name"] for a in lj.get("assets", [])]
               has_zip = any(n.startswith("rosemary-") and n.endswith(".zip") for n in lassets)
               has_apk = any(n.startswith("KernelSU_v") and n.endswith(".apk") for n in lassets)
+              has_ksud = "ksud-aarch64-linux-android" in lassets
               has_sha = "SHA256SUMS.txt" in lassets
-              ok6 = (has_zip and has_apk and has_sha)
+              ok6 = (has_zip and has_apk and has_ksud and has_sha)
               rec(
                   "6. Rilis Latest & titik-*",
                   ok6,
-                  f"Latest=`{ltag}` (zip={has_zip}, apk={has_apk}, SHA256SUMS={has_sha}), titik terbukti boot={len(titik_list)} ({', '.join(titik_list[:3]) or 'belum ditandai'})",
+                  f"Latest=`{ltag}` (zip={has_zip}, apk={has_apk}, ksud={has_ksud}, SHA256SUMS={has_sha}), titik terbukti boot={len(titik_list)} ({', '.join(titik_list[:3]) or 'belum ditandai'})",
               )
 
           # Tulis dashboard ke GITHUB_STEP_SUMMARY

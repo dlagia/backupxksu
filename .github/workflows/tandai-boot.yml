@@ -92,7 +92,7 @@ jobs:
           gh release edit "$TAG" --title "$JUDUL" --notes-file /tmp/body.md
 
           SEMUA=$(gh api "repos/${GH_REPO}/git/matching-refs/tags/titik-" --jq '.[].ref' |
-                    sed 's#^refs/tags/##' | LC_ALL=C sort -r)
+                    sed 's#^refs/tags/##' | grep -E '^titik-[0-9]{8}-[0-9]{6}$' | LC_ALL=C sort -r || true)
           {
             printf '## Titik terbukti boot\n\n'
             printf -- '- **%s** = rilis `%s`, commit `%s`\n\n' "$TITIK" "$TAG" "${SHA:0:9}"

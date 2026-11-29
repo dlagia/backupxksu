@@ -61,7 +61,7 @@ permissions:
 
 concurrency:
   group: build-all-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/final' }}
 
 jobs:
   # ============================================================
@@ -630,9 +630,15 @@ jobs:
                  "#include <linux/susfs_def.h>\n"
                  "#endif\n")
           GUARD = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-                   "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                   "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n"
+                   "\t\tm_cache_vma(m, vma);\n"
                    "\t\treturn 0;\n"
+                   "\t}\n"
                    "#endif\n")
+          GATHER_GUARD = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                          "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+                          "\t\treturn;\n"
+                          "#endif\n")
 
           s = open(PATH, encoding='utf-8', errors='surrogateescape').read()
           if "susfs_def.h" not in s:
@@ -642,25 +648,36 @@ jobs:
               s = s.replace(anchor, anchor + INC, 1)
               print("task_mmu: include susfs_def.h ditambahkan")
 
+          # Tangani blok SUS_MAP lama (3 baris) maupun baru (rollup_mode/skip_sus_map_walk) yang masuk ke smap_gather_stats()
           misplaced = re.compile(
               r'\n#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n'
-              r'\tif \(vma->vm_file && SUSFS_IS_INODE_SUS_MAP\(file_inode\(vma->vm_file\)\)\)\n'
-              r'\t\treturn 0;\n'
+              r'\tif \(vma->vm_file && SUSFS_IS_INODE_SUS_MAP\(file_inode\(vma->vm_file\)\)\)'
+              r'(?:\n\t\treturn 0;\n| \{\n[\s\S]*?\n\t\}\n)'
               r'#endif\n\n(\tsmaps_walk\.private = mss;\n)')
           n = len(misplaced.findall(s))
           if n == 1:
-              s = misplaced.sub(
-                  lambda m: (
-                      "\n#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
-                      "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
-                      "\t\treturn;\n"
-                      "#endif\n\n" + m.group(1)
-                  ),
-                  s,
-              )
-              print("task_mmu: guard SUS_MAP di smap_gather_stats() diperbaiki (return; agar smaps_rollup ikut tersembunyi)")
+              s = misplaced.sub(lambda m: "\n" + GATHER_GUARD + "\n" + m.group(1), s)
+              print("task_mmu: guard SUS_MAP di smap_gather_stats() dinormalisasi ke return;")
           elif n > 1:
               sys.exit("task_mmu: guard salah tempat ketemu %d kali" % n)
+
+          # Hapus label skip_sus_map_walk yang terbawa ke smap_gather_stats() (illegal sebelum '}')
+          b = s.find("static void smap_gather_stats(")
+          e = s.find("/* Show the contents common for smaps")
+          if b < 0 or e <= b:
+              sys.exit("task_mmu: urutan smap_gather_stats() tidak valid (b=%d, e=%d)" % (b, e))
+          gather_body = s[b:e]
+          stray_label = "\n#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nskip_sus_map_walk:\n#endif\n"
+          if stray_label in gather_body:
+              gather_body = gather_body.replace(stray_label, "")
+              print("task_mmu: label skip_sus_map_walk di smap_gather_stats() dibersihkan")
+          if "SUSFS_IS_INODE_SUS_MAP" not in gather_body:
+              anc = "\tsmaps_walk.private = mss;\n"
+              if gather_body.count(anc) != 1:
+                  sys.exit("task_mmu: anchor smaps_walk.private di smap_gather_stats() ketemu %d kali" % gather_body.count(anc))
+              gather_body = gather_body.replace(anc, GATHER_GUARD + "\n" + anc, 1)
+              print("task_mmu: guard SUS_MAP dipasang di smap_gather_stats()")
+          s = s[:b] + gather_body + s[e:]
 
           if not re.search(r'static int show_smap\(struct seq_file \*m, void \*v\)\n\{\n[^}]*?SUSFS_IS_INODE_SUS_MAP', s):
               anchor = ("static int show_smap(struct seq_file *m, void *v)\n"
@@ -670,7 +687,7 @@ jobs:
               if s.count(anchor) != 1:
                   sys.exit("task_mmu: anchor show_smap() ketemu %d kali (harus 1)" % s.count(anchor))
               s = s.replace(anchor, anchor + GUARD + "\n", 1)
-              print("task_mmu: guard SUS_MAP dipasang di show_smap()")
+              print("task_mmu: guard SUS_MAP (+ m_cache_vma) dipasang di show_smap()")
 
           open(PATH, 'w', encoding='utf-8', errors='surrogateescape').write(s)
 
@@ -681,8 +698,14 @@ jobs:
           e = s.find("/* Show the contents common for smaps")
           if b < 0 or e <= b:
               sys.exit("task_mmu: urutan smap_gather_stats() tidak valid (b=%d, e=%d)" % (b, e))
-          if "return 0;" in s[b:e]:
-              sys.exit("task_mmu: masih ada 'return 0;' di smap_gather_stats()")
+          gb = s[b:e]
+          for bad in ("return 0;", "rollup_mode", "skip_sus_map_walk"):
+              if bad in gb:
+                  sys.exit(f"task_mmu: masih ada '{bad}' di smap_gather_stats()")
+          if "SUSFS_IS_INODE_SUS_MAP" not in gb:
+              sys.exit("task_mmu: smap_gather_stats() tidak memiliki guard SUSFS_IS_INODE_SUS_MAP")
+          if "m_cache_vma(m, vma);\n\t\treturn 0;" not in s:
+              sys.exit("task_mmu: show_smap() belum memanggil m_cache_vma sebelum return 0")
           print("task_mmu: OK")
           FIX_TASK_MMU_PY
 
@@ -718,6 +741,12 @@ jobs:
                   s = s.replace(anc, "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\nextern bool susfs_is_inode_sus_kstat(", 1)
                   print("stat.c: #include <linux/susfs_def.h> ditambahkan")
                   changed = True
+              # Upstream >= e2778a308 memakai variabel lokal u32 sus_result_mask sehingga
+              # tidak pernah mengotori stat->result_mask dan sudah menangani is_fuse secara eksklusif.
+              if ("u32 sus_result_mask = 0;" in s
+                      and "sus_result_mask = is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;" in s
+                      and "stat->result_mask |= STATX_SUS_KSTAT" not in s):
+                  return s if changed else None
               fuse_bad = (
                   "\t\t\tif (!is_fuse) {\n"
                   "\t\t\t\t// stat->mnt_id = real_mount(path->mnt)->mnt_id;\n"
@@ -958,7 +987,7 @@ jobs:
           DPATH_FD_NEW = "\t\t\tdpath = d_path(&file->f_path, pathname, PAGE_SIZE);\n\t\t\tif (IS_ERR(dpath)) {\n"
           def fix_fd(s):
               changed = False
-              if FD_NEW not in s:
+              if "orig_flow:" in s and FD_NEW not in s:
                   need(s, FD_OLD, 'fs/proc/fd.c', 'goto orig_flow')
                   s = s.replace(FD_OLD, FD_NEW, 1)
                   changed = True
@@ -1050,7 +1079,11 @@ jobs:
           if re.search(MNT_PAT, st, re.M): err.append("fs/stat.c masih punya stat->mnt_id aktif")
           if re.search(r'^\+', st, re.M): err.append("fs/stat.c masih punya baris '+'")
           if '#include <linux/susfs_def.h>' not in st: err.append("fs/stat.c tanpa <linux/susfs_def.h>")
-          if 'stat->result_mask &= ~(STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);' not in st: err.append("fs/stat.c belum bersihkan STATX_SUS_KSTAT*")
+          stat_clean_local = ("u32 sus_result_mask = 0;" in st
+                              and "sus_result_mask = is_fuse ? STATX_SUS_KSTAT_FUSE : STATX_SUS_KSTAT;" in st
+                              and "stat->result_mask |= STATX_SUS_KSTAT" not in st)
+          if not stat_clean_local and 'stat->result_mask &= ~(STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);' not in st:
+              err.append("fs/stat.c belum bersihkan STATX_SUS_KSTAT*")
           if st.count('{') != st.count('}'): err.append("fs/stat.c brace tidak seimbang")
           sf = rd('fs/statfs.c')
           i_decl, i_use = sf.find('extern int susfs_sus_kstat_spoof_vfs_statfs'), sf.find(STATFS_ANCHOR)
@@ -2205,7 +2238,7 @@ jobs:
             mkdir -p "$d/include/firmware"
             printf '0x00\n' > "$d/include/firmware/fw_sample.i"
           done
-          grep -rl 'bq2597x_charger.o' --include=Makefile . 2>/dev/null | while read mk; do
+          (grep -rl 'bq2597x_charger.o' --include=Makefile . 2>/dev/null || true) | while read mk; do
             echo 'CFLAGS_REMOVE_bq2597x_charger.o += -mgeneral-regs-only' >> "$mk"
           done
           echo -n 'no_sanitize( tersisa: '
@@ -2884,7 +2917,7 @@ jobs:
             echo "| xxKSU (lokal, KSU_VERSION ${KSU_VER:-?}) | \`${KSU_SHA:-?}\` |"
             echo "| SUSFS (${SUSFS_VER:-v2.4.0} ala Najip + SELinux timing native) | \`${SUSFS_SHA:-?}\` |"
             echo "| Najip lifecycle 0002 | \`${NAJIP_SHA:-?}\` |"
-            echo "| NoMount PR #131 | \`${NOMOUNT_SHA:-?}\` |"
+            echo "| NoMount (CONFIG_NOMOUNT=y + nm) | \`${NOMOUNT_SHA:-?}\` |"
             echo "| Verifikasi ARM64 | 8/8 bukti biner \`Image.gz-dtb\` |"
             echo "| Paket | \`${ZIP:-belum terbentuk}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -3254,7 +3287,10 @@ jobs:
             KSU_VER=$(gh api "repos/${GH_REPO}/contents/kernel/Makefile?ref=${PREV_TAG}" --jq .content 2>/dev/null | base64 -d 2>/dev/null | grep -oE 'DKSU_VERSION=[0-9]+' | head -n 1 | cut -d= -f2 || true)
             [ -n "$KSU_VER" ] || KSU_VER=$(grep -oE 'DKSU_VERSION=[0-9]+' kernel/Makefile | head -n 1 | cut -d= -f2)
             SUSFS_SHA=$(grep '^SUSFS_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
-            SUSFS_VER=$(gh release view "$PREV_TAG" --repo "$GH_REPO" --json body --jq .body 2>/dev/null | grep -oE 'SUSFS v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | awk '{print $2}' || true)
+            SUSFS_VER=$(gh release view "$PREV_TAG" --repo "$GH_REPO" --json body --jq .body 2>/dev/null | sed -nE 's/^\| \*\*SUSFS\*\* \| `(v[0-9]+\.[0-9]+\.[0-9]+)` .*/\1/p' | head -n 1 || true)
+            if [ -z "$SUSFS_VER" ]; then
+              SUSFS_VER=$(gh release view "$PREV_TAG" --repo "$GH_REPO" --json body --jq .body 2>/dev/null | grep -oE 'SUSFS v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | awk '{print $2}' || true)
+            fi
             [ -n "$SUSFS_VER" ] || SUSFS_VER="v2.4.0"
             NAJIP_SHA=$(grep '^NAJIP_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
             NOMOUNT_SHA=$(grep '^NOMOUNT_PIN=' /tmp/pins.export | cut -d= -f2 | cut -c1-9)
@@ -3362,7 +3398,7 @@ jobs:
             printf '| **Kernel source** | `rosemary-13` @ `%s` (4.14.357 LTS OpenELA) | di-PIN |\n' "$KERNEL_SHA"
             printf '| **SUSFS** | `%s` @ `%s` (ala Najip + filter SELinux native A-B) | di-PIN |\n' "$SUSFS_VER" "$SUSFS_SHA"
             printf '| **Najip lifecycle 0002** | `%s` (+ perbaikan `TIF_PROC_UMOUNTED`) | di-PIN |\n' "$NAJIP_SHA"
-            printf '| **NoMount** | `%s` (PR #131 `lookup_one_len_unlocked`) | di-PIN |\n' "$NOMOUNT_SHA"
+            printf '| **NoMount** | `%s` (`CONFIG_NOMOUNT=y` + CLI `nm`) | di-PIN |\n' "$NOMOUNT_SHA"
             printf '\n<details><summary>Ketujuh pin eksternal yang mengunci build ini</summary>\n\n```\n'
             cat /tmp/pins.export
             printf '```\n\nCommit terpadu: `%s`.\n</details>\n' "$GITHUB_SHA"
