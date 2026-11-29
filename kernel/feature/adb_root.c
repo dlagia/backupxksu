@@ -105,7 +105,7 @@ envp_count_loop:
 	goto envp_count_loop;
 
 envp_count_done:
-	pr_info("%s: envp_count: %u \n", __func__, env_count);
+	pr_info("%s: envp_count: %zu \n", __func__, env_count);
 
 	// null env, we dont care
 	if (!env_count)
@@ -247,6 +247,12 @@ static int kernel_adb_root_feature_get(u64 *value)
 	return 0;
 }
 
+#ifdef CONFIG_KSU_TAMPER_SYSCALL_TABLE
+static void syscall_table_execve_sync(void);
+#else
+#define syscall_table_execve_sync() do { } while (0)
+#endif
+
 static int kernel_adb_root_feature_set(u64 value)
 {
 	bool enable = value != 0;
@@ -263,6 +269,7 @@ static int kernel_adb_root_feature_set(u64 value)
 		ksu_adb_root = false;
 		ksu_adb_root_branch_disable();
 	}
+	syscall_table_execve_sync();
 	pr_info("adb_root: set to %d\n", enable);
 	return 0;
 }

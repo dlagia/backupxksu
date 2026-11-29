@@ -113,7 +113,7 @@ static noinline void replace_syscall(void *storage_ptr, unsigned long syscall_nr
 	uintptr_t *slot = &table[syscall_nr];
 	uintptr_t sc_addr = table[syscall_nr];
 
-	if (!sc_addr)
+	if (!sc_addr || sc_addr == (uintptr_t)hook_fnptr)
 		return;
 
 	extern char _stext[], _etext[];

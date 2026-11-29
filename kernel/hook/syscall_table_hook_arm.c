@@ -176,6 +176,25 @@ static void syscall_table_sucompat_disable()
 	restore_syscall((void *)&armeabi_fstatat64, __ARMEABI_fstatat64, (void *)hook_armeabi_fstatat64, native_sct);
 }
 
+#if defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && defined(CONFIG_KSU_FEATURE_ADBROOT)
+static void syscall_table_execve_sync(void)
+{
+	guarded_mutex_lock(&sucompat_toggle_mutex);
+
+	if (ksu_su_compat_enabled || ksu_adb_root) {
+		replace_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, native_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		replace_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, native_sct);
+#endif
+	} else {
+		restore_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, native_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		restore_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, native_sct);
+#endif
+	}
+}
+#endif
+
 static void syscall_table_ksud_hook_init()
 {
 	replace_syscall((void *)&armeabi_reboot, __ARMEABI_reboot, (void *)hook_armeabi_reboot, native_sct);

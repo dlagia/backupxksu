@@ -426,6 +426,37 @@ static void syscall_table_sucompat_disable()
 #endif
 }
 
+#if defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && defined(CONFIG_KSU_FEATURE_ADBROOT)
+static void syscall_table_execve_sync(void)
+{
+	guarded_mutex_lock(&sucompat_toggle_mutex);
+
+	if (ksu_su_compat_enabled || ksu_adb_root) {
+		replace_syscall((void *)&aarch64_execve, __AARCH64_execve, (void *)hook_aarch64_execve, native_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		replace_syscall((void *)&aarch64_execveat, __AARCH64_execveat, (void *)hook_aarch64_execveat, native_sct);
+#endif
+#if defined(KSU_HOOK_COMPAT)
+		replace_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		replace_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, compat_sct);
+#endif
+#endif
+	} else {
+		restore_syscall((void *)&aarch64_execve, __AARCH64_execve, (void *)hook_aarch64_execve, native_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		restore_syscall((void *)&aarch64_execveat, __AARCH64_execveat, (void *)hook_aarch64_execveat, native_sct);
+#endif
+#if defined(KSU_HOOK_COMPAT)
+		restore_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		restore_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, compat_sct);
+#endif
+#endif
+	}
+}
+#endif
+
 static void syscall_table_ksud_hook_init()
 {
 	replace_syscall((void *)&aarch64_reboot, __AARCH64_reboot, (void *)hook_aarch64_reboot, native_sct);

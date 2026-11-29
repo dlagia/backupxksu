@@ -485,21 +485,19 @@ static void syscall_table_sucompat_disable();
 
 static void ksu_sucompat_enable()
 {
-
+	ksu_su_compat_enabled = true;
 	ksu_sucompat_enable_branch();
 	syscall_table_sucompat_enable();
 
-	ksu_su_compat_enabled = true;
 	pr_info("%s: hooks enabled: exec, faccessat, stat\n", __func__);
 }
 
 static void ksu_sucompat_disable()
 {
-
+	ksu_su_compat_enabled = false;
 	ksu_sucompat_disable_branch();
 	syscall_table_sucompat_disable();
 
-	ksu_su_compat_enabled = false;
 	pr_info("%s: hooks disabled: exec, faccessat, stat\n", __func__);
 }
 
