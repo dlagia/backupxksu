@@ -70,6 +70,25 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 	return 0;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 5, 0) && defined(CONFIG_AUDIT)
+#ifdef MODULE
+static __nocfi void ksu_audit_log_n_untrustedstring(struct audit_buffer *ab, const char *string, size_t len)
+{
+	static void (*fn)(struct audit_buffer *, const char *, size_t) __read_mostly = nullptr;
+	static bool initialized __read_mostly = false;
+
+	if (unlikely(!initialized)) {
+		fn = (void *)kallsyms_lookup_retry("audit_log_n_untrustedstring", lookup_noscan);
+		initialized = true;
+	}
+	if (fn)
+		fn(ab, string, len);
+}
+#else
+#define ksu_audit_log_n_untrustedstring audit_log_n_untrustedstring
+#endif
+#endif
+
 static __always_inline int ksu_hide_setxattr_inline(const char *name, void *value, size_t size)
 {
 	if (unlikely(!ksu_selinux_hide_enabled))
@@ -103,10 +122,13 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 5, 0) && defined(CONFIG_AUDIT)
 	{
+		size_t audit_size = size;
+		if (audit_size && str[audit_size - 1] == '\0')
+			audit_size--;
 		struct audit_buffer *ab = audit_log_start(audit_context(), GFP_ATOMIC, AUDIT_SELINUX_ERR);
 		if (ab) {
 			audit_log_format(ab, "op=setxattr invalid_context=");
-			audit_log_n_untrustedstring(ab, str, size);
+			ksu_audit_log_n_untrustedstring(ab, str, audit_size);
 			audit_log_end(ab);
 		}
 	}
