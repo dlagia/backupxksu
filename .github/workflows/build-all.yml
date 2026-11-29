@@ -689,6 +689,30 @@ jobs:
               s = s.replace(anchor, anchor + GUARD + "\n", 1)
               print("task_mmu: guard SUS_MAP (+ m_cache_vma) dipasang di show_smap()")
 
+          # Perbaiki pagemap_read(): pastikan vma berada di [start_vaddr, end) dan isi entri nol agar offset tidak bergeser
+          pm_old = (
+              "\t\tvma = find_vma(mm, start_vaddr);\n"
+              "\t\tif (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+              "\t\t\tgoto bypass_orig_flow;\n"
+          )
+          pm_new = (
+              "\t\tvma = find_vma(mm, start_vaddr);\n"
+              "\t\tif (vma && vma->vm_start < end && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {\n"
+              "\t\t\tunsigned long nr_pages = (end - start_vaddr) >> PAGE_SHIFT;\n"
+              "\t\t\tif (nr_pages > pm.len)\n"
+              "\t\t\t\tnr_pages = pm.len;\n"
+              "\t\t\tmemset(pm.buffer, 0, nr_pages * sizeof(pagemap_entry_t));\n"
+              "\t\t\tpm.pos = nr_pages;\n"
+              "\t\t\tret = 0;\n"
+              "\t\t\tgoto bypass_orig_flow;\n"
+              "\t\t}\n"
+          )
+          if pm_new not in s:
+              if s.count(pm_old) != 1:
+                  sys.exit("task_mmu: anchor pagemap_read() ketemu %d kali (harus 1)" % s.count(pm_old))
+              s = s.replace(pm_old, pm_new, 1)
+              print("task_mmu: pagemap_read() diperbaiki (cek vma->vm_start < end & zero-fill pm.buffer)")
+
           open(PATH, 'w', encoding='utf-8', errors='surrogateescape').write(s)
 
           s = open(PATH, encoding='utf-8', errors='surrogateescape').read()
@@ -706,6 +730,8 @@ jobs:
               sys.exit("task_mmu: smap_gather_stats() tidak memiliki guard SUSFS_IS_INODE_SUS_MAP")
           if "m_cache_vma(m, vma);\n\t\treturn 0;" not in s:
               sys.exit("task_mmu: show_smap() belum memanggil m_cache_vma sebelum return 0")
+          if pm_new not in s:
+              sys.exit("task_mmu: perbaikan pagemap_read() tidak terpasang")
           print("task_mmu: OK")
           FIX_TASK_MMU_PY
 
@@ -935,22 +961,287 @@ jobs:
                   s = s.replace(mark_old, mark_new, 1)
                   print("susfs.c: lepas creation ref fsnotify_put_mark(m) setelah add_mark sukses")
                   changed = True
-              # Bebaskan fsnotify_group bila watch_one_dir(&g_watch) gagal
+              # Retry watch_one_dir untuk FBE lambat; jika tetap gagal, bebaskan fsnotify_group & matikan static key
               mon_old = "\tret = watch_one_dir(&g_watch);\n\n\tSUSFS_LOGI(\"ret: %d\\n\", ret);\n"
               mon_new = (
-                  "\tret = watch_one_dir(&g_watch);\n"
+                  "\t{\n"
+                  "\t\tint retry;\n"
+                  "\t\tfor (retry = 0; retry < 30; retry++) {\n"
+                  "\t\t\tret = watch_one_dir(&g_watch);\n"
+                  "\t\t\tif (!ret)\n"
+                  "\t\t\t\tbreak;\n"
+                  "\t\t\tmsleep(1000);\n"
+                  "\t\t}\n"
+                  "\t}\n"
                   "\tif (ret) {\n"
                   "\t\tstruct fsnotify_group *grp = xchg(&g, NULL);\n"
                   "\t\tif (grp)\n"
                   "\t\t\tfsnotify_destroy_group(grp);\n"
+                  "\t\tif (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted)) {\n"
+                  "\t\t\tSUSFS_LOGE(\"watch_one_dir failed after retries (%d), disabling static key\\n\", ret);\n"
+                  "\t\t\tstatic_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);\n"
+                  "\t\t}\n"
                   "\t}\n\n"
                   "\tSUSFS_LOGI(\"ret: %d\\n\", ret);\n"
               )
               if mon_new not in s and mon_old in s:
-                  need(s, mon_old, 'fs/susfs.c', 'susfs_sdcard_monitor_fn group leak')
+                  need(s, mon_old, 'fs/susfs.c', 'susfs_sdcard_monitor_fn group leak + retry')
                   s = s.replace(mon_old, mon_new, 1)
-                  print("susfs.c: bebaskan fsnotify_group jika watch_one_dir gagal")
+                  print("susfs.c: retry watch_one_dir + bebaskan fsnotify_group & disable static key jika gagal")
                   changed = True
+              # 1. Guard if (!inode || !inode->i_mapping) di susfs_is_inode_sus_path() (race RCU lookup_fast)
+              isp_old = "\tif (!inode->i_mapping) {\n\t\tSUSFS_LOGE(\"inode->i_mapping is NULL\\n\");\n\t\treturn false;\n\t}\n\n\tif (inode->i_sb->s_magic == FUSE_SUPER_MAGIC)"
+              isp_new = "\tif (!inode || !inode->i_mapping) {\n\t\tSUSFS_LOGE(\"inode || inode->i_mapping is NULL\\n\");\n\t\treturn false;\n\t}\n\n\tif (inode->i_sb->s_magic == FUSE_SUPER_MAGIC)"
+              if isp_old in s:
+                  need(s, isp_old, 'fs/susfs.c', 'susfs_is_inode_sus_path null inode guard')
+                  s = s.replace(isp_old, isp_new, 1)
+                  print("susfs.c: tambah guard !inode pada susfs_is_inode_sus_path()")
+                  changed = True
+              # 2. RCU read lock di susfs_is_priority_uid_filtered() (wajib di 4.14 CONFIG_PREEMPT_RCU=y)
+              prio_old = (
+                  "\t/* no need rcu_read_lock() and rcu_read_unlock() here as caller already holds it */\n"
+                  "\tbitmap = rcu_dereference(priority_uid_filter_bitmap);\n"
+                  "\tif (likely(bitmap)) {\n"
+                  "\t\tif (test_bit(app_id - SUSFS_UID_FILTER_MIN_UID, bitmap->bits)) {\n"
+                  "\t\t\t//SUSFS_LOGI(\"uid '%u' is filtered\\n\", uid);\n"
+                  "\t\t\treturn true;\n"
+                  "\t\t}\n"
+                  "\t}\n"
+                  "\n"
+                  "\treturn false;\n"
+              )
+              prio_new = (
+                  "\tbool filtered = false;\n"
+                  "\trcu_read_lock();\n"
+                  "\tbitmap = rcu_dereference(priority_uid_filter_bitmap);\n"
+                  "\tif (likely(bitmap)) {\n"
+                  "\t\tif (test_bit(app_id - SUSFS_UID_FILTER_MIN_UID, bitmap->bits))\n"
+                  "\t\t\tfiltered = true;\n"
+                  "\t}\n"
+                  "\trcu_read_unlock();\n"
+                  "\treturn filtered;\n"
+              )
+              if prio_old in s:
+                  need(s, prio_old, 'fs/susfs.c', 'susfs_is_priority_uid_filtered rcu_read_lock')
+                  s = s.replace(prio_old, prio_new, 1)
+                  print("susfs.c: tambah rcu_read_lock/unlock pada susfs_is_priority_uid_filtered()")
+                  changed = True
+              # 3. Cek exact target_ino pada seluruh 9 lookup SUS_KSTAT_HLIST & OPEN_REDIRECT_HLIST
+              #    + fast-path AS_FLAGS_SUS_KSTAT & app UID di susfs_sus_kstat_spoof_show_map_vma()
+              hlist_fixes = [
+                  (
+                      "kstat generic_fillattr target_ino",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {\n"
+                      "\t\tif (entry->target_dev == target_dev &&\n"
+                      "\t\t\tentry->is_fuse == is_fuse)\n"
+                      "\t\t{\n"
+                      "\t\t\tSUSFS_LOGI(\"spoofing kstat for vfs_getattr_nosec",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {\n"
+                      "\t\tif (entry->target_ino == target_ino &&\n"
+                      "\t\t\tentry->target_dev == target_dev &&\n"
+                      "\t\t\tentry->is_fuse == is_fuse)\n"
+                      "\t\t{\n"
+                      "\t\t\tSUSFS_LOGI(\"spoofing kstat for vfs_getattr_nosec",
+                  ),
+                  (
+                      "kstat show_map_vma fast-path + target_ino",
+                      "void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, unsigned long *out_ino) {\n"
+                      "\tstruct st_susfs_sus_kstat_hlist *entry = NULL;\n"
+                      "\tstruct fuse_inode *fi = NULL;\n"
+                      "\tunsigned long target_ino = 0;\n"
+                      "\tdev_t target_dev = 0;\n"
+                      "\tbool is_fuse = false;\n"
+                      "\n"
+                      "\tif (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {\n"
+                      "\t\tfi = get_fuse_inode(inode);\n"
+                      "\t\tif (!fi || !fi->inode.i_mapping) {\n"
+                      "\t\t\tSUSFS_LOGE(\"fi || fi->inode.i_mapping is NULL\\n\");\n"
+                      "\t\t\treturn;\n"
+                      "\t\t}\n"
+                      "\t\ttarget_ino = fi->inode.i_ino;\n"
+                      "\t\ttarget_dev = fi->inode.i_sb->s_dev;\n"
+                      "\t\tis_fuse = true;\n"
+                      "\t\tgoto out_spoof_kstat;\n"
+                      "\t}\n"
+                      "\t\n"
+                      "\tif (!inode->i_mapping) {\n"
+                      "\t\tSUSFS_LOGE(\"inode->i_mapping is NULL\\n\");\n"
+                      "\t\treturn;\n"
+                      "\t}\n"
+                      "\n"
+                      "\ttarget_ino = inode->i_ino;\n"
+                      "\ttarget_dev = inode->i_sb->s_dev;\n"
+                      "\n"
+                      "out_spoof_kstat:\n"
+                      "\trcu_read_lock();\n"
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {\n"
+                      "\t\tif (entry->target_dev == target_dev &&\n"
+                      "\t\t\tentry->is_fuse == is_fuse)\n",
+                      "void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, unsigned long *out_ino) {\n"
+                      "\tstruct st_susfs_sus_kstat_hlist *entry = NULL;\n"
+                      "\tstruct fuse_inode *fi = NULL;\n"
+                      "\tunsigned long target_ino = 0;\n"
+                      "\tdev_t target_dev = 0;\n"
+                      "\tbool is_fuse = false;\n"
+                      "\n"
+                      "\tif (!inode || !susfs_is_current_app_uid())\n"
+                      "\t\treturn;\n"
+                      "\n"
+                      "\tif (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {\n"
+                      "\t\tfi = get_fuse_inode(inode);\n"
+                      "\t\tif (!fi || !fi->inode.i_mapping)\n"
+                      "\t\t\treturn;\n"
+                      "\t\tif (!test_bit(AS_FLAGS_SUS_KSTAT, &fi->inode.i_mapping->flags))\n"
+                      "\t\t\treturn;\n"
+                      "\t\ttarget_ino = fi->inode.i_ino;\n"
+                      "\t\ttarget_dev = fi->inode.i_sb->s_dev;\n"
+                      "\t\tis_fuse = true;\n"
+                      "\t\tgoto out_spoof_kstat;\n"
+                      "\t}\n"
+                      "\n"
+                      "\tif (!inode->i_mapping || !test_bit(AS_FLAGS_SUS_KSTAT, &inode->i_mapping->flags))\n"
+                      "\t\treturn;\n"
+                      "\n"
+                      "\ttarget_ino = inode->i_ino;\n"
+                      "\ttarget_dev = inode->i_sb->s_dev;\n"
+                      "\n"
+                      "out_spoof_kstat:\n"
+                      "\trcu_read_lock();\n"
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {\n"
+                      "\t\tif (entry->target_ino == target_ino &&\n"
+                      "\t\t\tentry->target_dev == target_dev &&\n"
+                      "\t\t\tentry->is_fuse == is_fuse)\n",
+                  ),
+                  (
+                      "kstat vfs_statfs target_ino + target_dev",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_inode->i_ino) {\n"
+                      "\t\tif (entry->target_dev == inode->i_sb->s_dev)\n",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_inode->i_ino) {\n"
+                      "\t\tif (entry->target_ino == target_inode->i_ino &&\n"
+                      "\t\t\tentry->target_dev == target_inode->i_sb->s_dev &&\n"
+                      "\t\t\tentry->is_fuse == *is_fuse)\n",
+                  ),
+                  (
+                      "kstat inotify_fdinfo target_ino",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {\n"
+                      "\t\tif (entry->target_dev == *out_target_dev)\n",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {\n"
+                      "\t\tif (entry->target_ino == *out_target_ino &&\n"
+                      "\t\t\tentry->target_dev == *out_target_dev)\n",
+                  ),
+                  (
+                      "kstat proc_fd_seq_show target_ino",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {\n"
+                      "\t\tif (entry->target_dev == target_dev)\n",
+                      "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {\n"
+                      "\t\tif (entry->target_ino == *out_target_ino &&\n"
+                      "\t\t\tentry->target_dev == target_dev)\n",
+                  ),
+                  (
+                      "open_redirect do_sys_openat target_ino",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (!entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (!entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_ino == inode->i_ino &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n",
+                  ),
+                  (
+                      "open_redirect vfs_readlink target_ino + POSIX len",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                      "\t\t{\n"
+                      "\t\t\tSUSFS_LOGI(\"spoof path '%s' to '%s'\\n\",\n"
+                      "\t\t\t\t\tentry->info.target_pathname, entry->info.redirected_pathname);\n"
+                      "\t\t\tif (strlen(entry->info.redirected_pathname) >= buflen) {\n"
+                      "\t\t\t\tSUSFS_LOGE(\"buflen not big enough\\n\");\n"
+                      "\t\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\t\treturn -ENAMETOOLONG;\n"
+                      "\t\t\t}\n"
+                      "\t\t\tif (copy_to_user(buffer, entry->info.redirected_pathname, strlen(entry->info.redirected_pathname))) {\n"
+                      "\t\t\t\tSUSFS_LOGE(\"copy_to_user() failed\\n\");\n"
+                      "\t\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\t\treturn -EFAULT;\n"
+                      "\t\t\t}\n"
+                      "\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\treturn 0;\n"
+                      "\t\t}\n"
+                      "\t}\n",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_ino == inode->i_ino &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                      "\t\t{\n"
+                      "\t\t\tint len = strlen(entry->info.redirected_pathname);\n"
+                      "\t\t\tSUSFS_LOGI(\"spoof path '%s' to '%s'\\n\",\n"
+                      "\t\t\t\t\tentry->info.target_pathname, entry->info.redirected_pathname);\n"
+                      "\t\t\tif (buflen <= 0) {\n"
+                      "\t\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\t\treturn -EINVAL;\n"
+                      "\t\t\t}\n"
+                      "\t\t\tif (len > buflen)\n"
+                      "\t\t\t\tlen = buflen;\n"
+                      "\t\t\tif (copy_to_user(buffer, entry->info.redirected_pathname, len)) {\n"
+                      "\t\t\t\tSUSFS_LOGE(\"copy_to_user() failed\\n\");\n"
+                      "\t\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\t\treturn -EFAULT;\n"
+                      "\t\t\t}\n"
+                      "\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\treturn len;\n"
+                      "\t\t}\n"
+                      "\t}\n",
+                  ),
+                  (
+                      "open_redirect do_proc_readlink target_ino",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                      "\t\t{\n"
+                      "\t\t\tSUSFS_LOGI(\"spoof path '%s' to '%s'\\n\",\n"
+                      "\t\t\t\t\tentry->info.target_pathname, entry->info.redirected_pathname);\n"
+                      "\t\t\tif (strlen(entry->info.redirected_pathname) >= buflen) {\n"
+                      "\t\t\t\tSUSFS_LOGE(\"buflen not big enough\\n\");\n"
+                      "\t\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\t\treturn -ENAMETOOLONG;\n"
+                      "\t\t\t}\n"
+                      "\t\t\tstrscpy(tmp_buf, entry->info.redirected_pathname, SUSFS_MAX_LEN_PATHNAME - 1);\n",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_ino == inode->i_ino &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                      "\t\t{\n"
+                      "\t\t\tSUSFS_LOGI(\"spoof path '%s' to '%s'\\n\",\n"
+                      "\t\t\t\t\tentry->info.target_pathname, entry->info.redirected_pathname);\n"
+                      "\t\t\tif (strlen(entry->info.redirected_pathname) >= buflen) {\n"
+                      "\t\t\t\tSUSFS_LOGE(\"buflen not big enough\\n\");\n"
+                      "\t\t\t\tsrcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);\n"
+                      "\t\t\t\treturn -ENAMETOOLONG;\n"
+                      "\t\t\t}\n"
+                      "\t\t\tstrscpy(tmp_buf, entry->info.redirected_pathname, buflen);\n",
+                  ),
+                  (
+                      "open_redirect show_map_vma_srcu target_ino",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                      "\t\t{\n"
+                      "\t\t\tSUSFS_LOGI(\"spoof maps ino/dev/name",
+                      "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                      "\t\tif (entry->reversed_lookup_only &&\n"
+                      "\t\t\tentry->target_ino == inode->i_ino &&\n"
+                      "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                      "\t\t{\n"
+                      "\t\t\tSUSFS_LOGI(\"spoof maps ino/dev/name",
+                  ),
+              ]
+              for lbl, old_h, new_h in hlist_fixes:
+                  if new_h not in s:
+                      need(s, old_h, 'fs/susfs.c', lbl)
+                      s = s.replace(old_h, new_h, 1)
+                      print(f"susfs.c: {lbl} diperbaiki")
+                      changed = True
               return s if changed else None
 
           def fix_avc_leak(s):
@@ -1062,9 +1353,141 @@ jobs:
                   changed = True
               return s if changed else None
 
+          def fix_namei(s):
+              changed = False
+              # 1. RCU lookup_fast: baca dentry->d_inode sekali dengan READ_ONCE()
+              lf_block_old = (
+                  "\t\tif (is_nd_state_lookup_last_and_open_last && dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
+                  "\t\t\tsusfs_is_inode_sus_path(dentry->d_inode))\n"
+                  "\t\t{\n"
+                  "\t\t\tif (d_in_lookup(dentry))\n"
+                  "\t\t\t\td_lookup_done(dentry);\n"
+                  "\t\t\t// no dput() here, __d_lookup_rcu() does not take the dentry->d_lockref.count\n"
+                  "\t\t\tdentry = NULL;\n"
+                  "\t\t}\n"
+              )
+              lf_block_new = (
+                  "\t\tif (is_nd_state_lookup_last_and_open_last && dentry && !IS_ERR(dentry)) {\n"
+                  "\t\t\tstruct inode *sus_inode = READ_ONCE(dentry->d_inode);\n"
+                  "\t\t\tif (sus_inode && susfs_is_inode_sus_path(sus_inode)) {\n"
+                  "\t\t\t\tif (d_in_lookup(dentry))\n"
+                  "\t\t\t\t\td_lookup_done(dentry);\n"
+                  "\t\t\t\t// no dput() here, __d_lookup_rcu() does not take the dentry->d_lockref.count\n"
+                  "\t\t\t\tdentry = NULL;\n"
+                  "\t\t\t}\n"
+                  "\t\t}\n"
+              )
+              if lf_block_new not in s:
+                  need(s, lf_block_old, 'fs/namei.c', 'lookup_fast RCU READ_ONCE(dentry->d_inode)')
+                  s = s.replace(lf_block_old, lf_block_new, 1)
+                  print("namei.c: lookup_fast RCU memakai READ_ONCE(dentry->d_inode)")
+                  changed = True
+              # 2. path_openat OPEN_REDIRECT: tutup file hasil open pertama dan alokasi struct file baru sebelum redirect
+              po_old = (
+                  "\t\t\tif (fake_filename && !IS_ERR(fake_filename)) {\n"
+                  "\t\t\t\tconst char *new_s = NULL;\n"
+                  "\t\t\t\tterminate_walk(nd);\n"
+                  "\t\t\t\trestore_nameidata();\n"
+                  "\t\t\t\tset_nameidata(nd, old_dfd, fake_filename);\n"
+                  "\t\t\t\tnew_s = path_init(nd, flags);\n"
+              )
+              po_new = (
+                  "\t\t\tif (fake_filename && !IS_ERR(fake_filename)) {\n"
+                  "\t\t\t\tconst char *new_s = NULL;\n"
+                  "\t\t\t\tstruct file *new_file;\n"
+                  "\t\t\t\tterminate_walk(nd);\n"
+                  "\t\t\t\tif (opened & FILE_OPENED)\n"
+                  "\t\t\t\t\tfput(file);\n"
+                  "\t\t\t\telse\n"
+                  "\t\t\t\t\tput_filp(file);\n"
+                  "\t\t\t\topened = 0;\n"
+                  "\t\t\t\tnew_file = get_empty_filp();\n"
+                  "\t\t\t\tif (IS_ERR(new_file)) {\n"
+                  "\t\t\t\t\tputname(fake_filename);\n"
+                  "\t\t\t\t\treturn new_file;\n"
+                  "\t\t\t\t}\n"
+                  "\t\t\t\tfile = new_file;\n"
+                  "\t\t\t\trestore_nameidata();\n"
+                  "\t\t\t\tset_nameidata(nd, old_dfd, fake_filename);\n"
+                  "\t\t\t\tnew_s = path_init(nd, flags);\n"
+              )
+              if po_new not in s:
+                  need(s, po_old, 'fs/namei.c', 'path_openat OPEN_REDIRECT fresh struct file')
+                  s = s.replace(po_old, po_new, 1)
+                  print("namei.c: path_openat OPEN_REDIRECT melepas file lama & alokasi struct file baru")
+                  changed = True
+              # 3. generic_readlink & vfs_readlink: kembalikan jumlah byte (>= 0) atau error non-ENOENT tanpa membocorkan target asli
+              rl1_old = (
+                  "\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n"
+                  "\t\tif (!res) {\n"
+                  "\t\t\tdo_delayed_call(&done);\n"
+                  "\t\t\treturn res;\n"
+                  "\t\t}\n"
+              )
+              rl1_new = (
+                  "\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n"
+                  "\t\tif (res != -ENOENT) {\n"
+                  "\t\t\tdo_delayed_call(&done);\n"
+                  "\t\t\treturn res;\n"
+                  "\t\t}\n"
+              )
+              rl2_old = (
+                  "\t\t\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n"
+                  "\t\t\t\tif (!res)\n"
+                  "\t\t\t\t\treturn res;\n"
+              )
+              rl2_new = (
+                  "\t\t\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n"
+                  "\t\t\t\tif (res != -ENOENT)\n"
+                  "\t\t\t\t\treturn res;\n"
+              )
+              if rl1_new not in s:
+                  need(s, rl1_old, 'fs/namei.c', 'generic_readlink res != -ENOENT')
+                  s = s.replace(rl1_old, rl1_new, 1)
+                  changed = True
+              if rl2_new not in s:
+                  need(s, rl2_old, 'fs/namei.c', 'vfs_readlink res != -ENOENT')
+                  s = s.replace(rl2_old, rl2_new, 1)
+                  changed = True
+              if changed:
+                  print("namei.c: generic_readlink & vfs_readlink return byte count diperbaiki")
+              return s if changed else None
+
+          def fix_readdir(s):
+              # filldir, filldir64, compat_filldir (diikuti 'dirent = buf->current_dir;', bukan compat_fillonedir):
+              # bersihkan buf->error = 0 saat SUS_PATH menyembunyikan entri agar mengembalikan 0 (EOF), bukan -EINVAL.
+              old = (
+                  "\tif (susfs_is_inode_sus_path(inode)) {\n"
+                  "\t\tiput(inode);\n"
+                  "\t\treturn 0;\n"
+                  "\t}\n"
+                  "\tiput(inode);\n"
+                  "orig_flow:\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tdirent = buf->current_dir;\n"
+              )
+              new = (
+                  "\tif (susfs_is_inode_sus_path(inode)) {\n"
+                  "\t\tiput(inode);\n"
+                  "\t\tbuf->error = 0;\n"
+                  "\t\treturn 0;\n"
+                  "\t}\n"
+                  "\tiput(inode);\n"
+                  "orig_flow:\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tdirent = buf->current_dir;\n"
+              )
+              if s.count(new) == 3:
+                  return None
+              need(s, old, 'fs/readdir.c', 'filldir/filldir64/compat_filldir SUS_PATH buf->error', n=3)
+              print("readdir.c: 3 fungsi filldir* membersihkan buf->error = 0 saat entri SUS_PATH disembunyikan")
+              return s.replace(old, new)
+
           rw('fs/stat.c', fix_stat)
           rw('fs/statfs.c', fix_statfs)
           rw('fs/susfs.c', fix_susfs)
+          rw('fs/namei.c', fix_namei)
+          rw('fs/readdir.c', fix_readdir)
           rw('fs/proc/fd.c', fix_fd)
           rw('fs/notify/fdinfo.c', fix_fdinfo)
           rw('fs/super.c', fix_super_ida)
@@ -1102,6 +1525,24 @@ jobs:
               err.append("fs/susfs.c belum melepas creation ref fsnotify_put_mark(m)")
           if "fsnotify_destroy_group(grp);" not in su:
               err.append("fs/susfs.c belum membebaskan fsnotify_group saat watch_one_dir gagal")
+          if "if (!inode || !inode->i_mapping)" not in su:
+              err.append("fs/susfs.c susfs_is_inode_sus_path belum guard !inode")
+          if "bitmap = rcu_dereference(priority_uid_filter_bitmap);" in su and "rcu_read_lock();\n\tbitmap = rcu_dereference(priority_uid_filter_bitmap);" not in su:
+              err.append("fs/susfs.c susfs_is_priority_uid_filtered tanpa rcu_read_lock")
+          if su.count("entry->target_ino ==") < 9:
+              err.append("fs/susfs.c belum cek entry->target_ino pada semua 9 hash lookup")
+          if "watch_one_dir failed after retries" not in su:
+              err.append("fs/susfs.c susfs_sdcard_monitor_fn belum punya retry/disable fallback")
+          nm = rd('fs/namei.c')
+          if "READ_ONCE(dentry->d_inode)" not in nm:
+              err.append("fs/namei.c lookup_fast belum memakai READ_ONCE(dentry->d_inode)")
+          if "new_file = get_empty_filp();" not in nm:
+              err.append("fs/namei.c path_openat OPEN_REDIRECT belum melepas file lama")
+          if nm.count("if (res != -ENOENT)") < 2:
+              err.append("fs/namei.c readlink OPEN_REDIRECT belum mengembalikan byte count")
+          rd_c = rd('fs/readdir.c')
+          if rd_c.count("buf->error = 0;\n\t\treturn 0;") != 3:
+              err.append("fs/readdir.c filldir* belum reset buf->error = 0 pada SUS_PATH")
           fd = rd('fs/proc/fd.c')
           if fd.count('{') != fd.count('}'): err.append("fs/proc/fd.c brace tidak seimbang")
           if DPATH_FD_OLD in fd: err.append("fs/proc/fd.c masih pakai if (!dpath)")
@@ -1640,12 +2081,24 @@ jobs:
               "#ifdef CONFIG_KSU_SUSFS\n"
               "static bool ksu_should_destroy_access_rule(const char *str, size_t limit)\n"
               "{\n"
-              "\tif (!str)\n"
+              "\tif (!str || !limit)\n"
               "\t\treturn false;\n"
               "\n"
-              "\tconst char *str2 = strnchr(str, limit, ' ');\n"
-              "\tif (!str2)\n"
+              "\tsize_t i = 0;\n"
+              "\twhile (i < limit && (str[i] == ' ' || str[i] == '\\t' || str[i] == '\\n' || str[i] == '\\r' || str[i] == '\\v' || str[i] == '\\f'))\n"
+              "\t\ti++;\n"
+              "\tsize_t src_start = i;\n"
+              "\twhile (i < limit && str[i] != '\\0' && str[i] != ' ' && str[i] != '\\t' && str[i] != '\\n' && str[i] != '\\r' && str[i] != '\\v' && str[i] != '\\f')\n"
+              "\t\ti++;\n"
+              "\tsize_t src_len = i - src_start;\n"
+              "\tif (!src_len || i >= limit || str[i] == '\\0')\n"
               "\t\treturn false;\n"
+              "\twhile (i < limit && (str[i] == ' ' || str[i] == '\\t' || str[i] == '\\n' || str[i] == '\\r' || str[i] == '\\v' || str[i] == '\\f'))\n"
+              "\t\ti++;\n"
+              "\tif (i >= limit || str[i] == '\\0')\n"
+              "\t\treturn false;\n"
+              "\tconst char *str2 = str + i;\n"
+              "\tsize_t tgt_limit = limit - i;\n"
               "\n"
               "{\n"
               "\tstruct ksu_hide_buf *rule_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_rule_list);\n"
@@ -1660,7 +2113,7 @@ jobs:
               "\t\tconst char *tgt_rule = src_rule + src_sz;\n"
               "\t\tsize_t tgt_sz = strlen(tgt_rule) + 1;\n"
               "\n"
-              "\t\tif (strnstr(str, src_rule, str2 - str) && strnstr(str2, tgt_rule, limit - (str2 - str)))\n"
+              "\t\tif (strnstr(str + src_start, src_rule, src_len) && strnstr(str2, tgt_rule, tgt_limit))\n"
               "\t\t\treturn true;\n"
               "\n"
               "\t\toffset = offset + src_sz + tgt_sz;\n"
@@ -1722,18 +2175,15 @@ jobs:
               "\tif (ino != SEL_ACCESS)\n"
               "\t\tgoto skip_destroy;\n"
               "\n"
-              "\tchar kbuf[128];\n"
-              "\tsize_t len = (size < 128) ? size : 127;\n"
+              "\tchar *data = simple_transaction_get(file, buf, size);\n"
+              "\tif (IS_ERR(data))\n"
+              "\t\treturn data;\n"
               "\n"
-              "\tif (!!copy_from_user(kbuf, buf, len))\n"
-              "\t\tgoto skip_destroy;\n"
-              "\n"
-              "\tkbuf[len] = '\\0';\n"
-              "\tif (ksu_should_destroy_access_rule(kbuf, len)) {\n"
-              "\t\tpr_info_ratelimited(\"selinux_hide: simple_transaction_get: destroy rule: %s \\n\", kbuf);\n"
+              "\tif (ksu_should_destroy_access_rule(data, size)) {\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: simple_transaction_get: destroy rule: %.*s \\n\", (int)min_t(size_t, size, 128), data);\n"
               "\t\treturn ERR_PTR(-EINVAL);\n"
               "\t}\n"
-              "\tgoto skip_destroy;\n"
+              "\treturn data;\n"
               "#else\n"
               "\tchar *data = simple_transaction_get(file, buf, size);\n"
               "\tif (IS_ERR(data))\n"
@@ -1875,15 +2325,17 @@ jobs:
               "\tif (ino != SEL_ACCESS)\n"
               "\t\tgoto skip_destroy;\n"
               "\n"
-              "\tchar kbuf[128];\n"
-              "\tsize_t len = (size < 128) ? size : 127;\n"
+              "\tsize_t len = (size < PAGE_SIZE) ? size : (PAGE_SIZE - 1);\n"
+              "\tchar *kbuf __offstack_flags(len + 1, GFP_KERNEL);\n"
+              "\tif (!kbuf)\n"
+              "\t\tgoto skip_destroy;\n"
               "\n"
               "\tif (!!copy_from_user(kbuf, buf, len))\n"
               "\t\tgoto skip_destroy;\n"
               "\n"
               "\tkbuf[len] = '\\0';\n"
               "\tif (ksu_should_destroy_access_rule(kbuf, len)) {\n"
-              "\t\tpr_info_ratelimited(\"selinux_hide: selinux_transaction_write: destroy rule: %s \\n\", kbuf);\n"
+              "\t\tpr_info_ratelimited(\"selinux_hide: selinux_transaction_write: destroy rule: %.*s \\n\", (int)min_t(size_t, len, 128), kbuf);\n"
               "\t\treturn -EINVAL;\n"
               "\t}\n"
               "#else\n"
