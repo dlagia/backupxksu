@@ -10,7 +10,7 @@
 
 ## Project Overview
 
-`dlagia/backupxksu` is an all-in-one Xiaomi Rosemary (Redmi Note 10S, 4.14.357 LTS / uname `4.14.186-perf`) kernel and xxKSU Manager repository with a kernel module, Rust userspace daemons, a Kotlin Manager app, and WebUI JS library.
+`dlagia/backupxksu` is an all-in-one Xiaomi Rosemary (Redmi Note 10S, 4.14.357 LTS / uname `4.14.186-perf`) kernel and xxKSU Manager repository with a kernel module, Rust userspace daemons, and a Kotlin Manager app.
 
 ## Repository Structure
 

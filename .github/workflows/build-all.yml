@@ -1660,7 +1660,7 @@ jobs:
               "\n"
               "\tchar *data = simple_transaction_get(file, buf, size);\n"
               "\tif (IS_ERR(data))\n"
-              "\t\treturn PTR_ERR(data);\n"
+              "\t\treturn data;\n"
               "\n"
               "\tif (ino == SEL_CONTEXT && ksu_should_destroy_context(data, size, true)) {\n"
               "\t\tpr_info_ratelimited(\"selinux_hide: simple_transaction_get: context: destroy: %s \\n\", data);\n"
@@ -1873,20 +1873,6 @@ jobs:
               "\t}\n"
               "#endif\n",
               "selinux_hide.c -> fallback transaction_write khusus rule SEL_ACCESS",
-          )
-
-          patch_exact(
-              "KernelSU/kernel/feature/selinux_hide.c",
-              "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n"
-              "\t\tmsleep(1000);\n",
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "\twhile (*(volatile bool *)&ksu_vfs_read_hook)\n"
-              "\t\tmsleep(1000);\n"
-              "#else\n"
-              "\tif (*(volatile bool *)&ksu_vfs_read_hook)\n"
-              "\t\tmsleep(1000);\n"
-              "#endif\n",
-              "selinux_hide.c -> perbaiki race boot if->while ksu_vfs_read_hook",
           )
 
           patch_exact(
@@ -3068,9 +3054,9 @@ jobs:
           APK_BASE="$(basename "$APK")"
           echo "APK: $APK_BASE ($(stat -c%s "$APK") byte)"
 
-          # Pastikan nama APK cocok regex Downloader.kt: Regex("v(.+?)_(\\d+)-")
-          printf '%s' "$APK_BASE" | grep -qE '^KernelSU_v.+_[0-9]+-.*\.apk$' || {
-            echo "ERROR: nama APK '$APK_BASE' tidak cocok regex Downloader.kt (v<ver>_<code>-)"
+          # Pastikan nama APK cocok regex Downloader.kt: Regex("v(.+?)_(\\d+)(?:-|\\.apk$)")
+          printf '%s' "$APK_BASE" | grep -qE '^KernelSU_v.+_[0-9]+(-.*)?\.apk$' || {
+            echo "ERROR: nama APK '$APK_BASE' tidak cocok regex Downloader.kt (v<ver>_<code>(-|.apk))"
             exit 1
           }
 
@@ -3294,7 +3280,7 @@ jobs:
             python3 - "release-assets/${APK_NAME}" <<'REVERIFY_APK_PY'
           import hashlib, re, struct, sys, zipfile
           apk = sys.argv[1]
-          assert re.search(r"v(.+?)_(\d+)-", apk), f"Nama APK warisan tidak cocok regex Downloader.kt: {apk}"
+          assert re.search(r"v(.+?)_(\d+)(?:-|\.apk$)", apk), f"Nama APK warisan tidak cocok regex Downloader.kt: {apk}"
           data = open(apk, "rb").read()
           fsize = len(data)
           eocd = None
