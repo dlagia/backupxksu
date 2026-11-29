@@ -359,9 +359,10 @@ sealed class LkmSelection : Parcelable {
 
 private fun writeLkmFile(lkm: LkmSelection): File? {
     if (lkm !is LkmSelection.LkmUri) return null
+    val input = ksuApp.contentResolver.openInputStream(lkm.uri) ?: return null
     val file = File(ksuApp.cacheDir, "kernelsu-tmp-lkm.ko")
-    ksuApp.contentResolver.openInputStream(lkm.uri)?.use { input ->
-        file.outputStream().use { output -> input.copyTo(output) }
+    input.use { stream ->
+        file.outputStream().use { output -> stream.copyTo(output) }
     }
     return file
 }
@@ -545,7 +546,7 @@ suspend fun probeRemoteBootPartitions(url: String): ProbeResult = withContext(Di
 }
 
 private fun newDownloadClient(): OkHttpClient {
-    return OkHttpClient.Builder()
+    return ksuApp.okhttpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)

@@ -196,11 +196,12 @@ class RandomAccessFileInterface {
     }
 
     fun closeAll() {
-        openFiles.forEach { (id, raf) ->
-            runCatching {
-                synchronized(raf) { raf.close() }
-            }.onFailure { Log.e(TAG, "closeAll failed for $id", it) }
+        openFiles.entries.forEach { (id, raf) ->
+            if (openFiles.remove(id, raf)) {
+                runCatching {
+                    synchronized(raf) { raf.close() }
+                }.onFailure { Log.e(TAG, "closeAll failed for $id", it) }
+            }
         }
-        openFiles.clear()
     }
 }
