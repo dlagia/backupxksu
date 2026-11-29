@@ -77,9 +77,9 @@ static __nocfi void ksu_audit_log_n_untrustedstring(struct audit_buffer *ab, con
 	static void (*fn)(struct audit_buffer *, const char *, size_t) __read_mostly = nullptr;
 	static bool initialized __read_mostly = false;
 
-	if (unlikely(!initialized)) {
+	if (unlikely(!smp_load_acquire(&initialized))) {
 		fn = (void *)kallsyms_lookup_retry("audit_log_n_untrustedstring", lookup_noscan);
-		initialized = true;
+		smp_store_release(&initialized, true);
 	}
 	if (fn)
 		fn(ab, string, len);

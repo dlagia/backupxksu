@@ -236,10 +236,22 @@ check_rule:
 	if (types_only)
 		return false;
 
-	// double strstr
-	const char *str2 = strnchr(str, limit, ' ');
-	if (!str2)
+	// match sscanf("%s %s %hu") whitespace semantics in sel_write_access()
+	size_t i = 0;
+	while (i < limit && (str[i] == ' ' || str[i] == '\t' || str[i] == '\n' || str[i] == '\r' || str[i] == '\v' || str[i] == '\f'))
+		i++;
+	size_t src_start = i;
+	while (i < limit && str[i] != '\0' && str[i] != ' ' && str[i] != '\t' && str[i] != '\n' && str[i] != '\r' && str[i] != '\v' && str[i] != '\f')
+		i++;
+	size_t src_len = i - src_start;
+	if (!src_len || i >= limit || str[i] == '\0')
 		return false;
+	while (i < limit && (str[i] == ' ' || str[i] == '\t' || str[i] == '\n' || str[i] == '\r' || str[i] == '\v' || str[i] == '\f'))
+		i++;
+	if (i >= limit || str[i] == '\0')
+		return false;
+	const char *str2 = str + i;
+	size_t tgt_limit = limit - i;
 
 { // scope++
 	struct ksu_hide_buf *rule_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_rule_list);
@@ -254,7 +266,7 @@ check_rule:
 		const char *tgt_rule = src_rule + src_sz;
 		size_t tgt_sz = strlen(tgt_rule) + 1;
 
-		if (strnstr(str, src_rule, str2 - str) && strnstr(str2, tgt_rule, limit - (str2 - str)))
+		if (strnstr(str + src_start, src_rule, src_len) && strnstr(str2, tgt_rule, tgt_limit))
 			return true;
 
 		offset = offset + src_sz + tgt_sz;
