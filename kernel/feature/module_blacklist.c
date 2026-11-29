@@ -89,7 +89,7 @@ static inline void ksu_hook_syscall_init_module(void)
 #endif
 
 // Merge the configured names into the kernel's native module_blacklist.
-void __init ksu_module_blacklist_init(void)
+noinline void __init ksu_module_blacklist_init(void)
 {
 	char **native_blacklist;
 	const char *existing;

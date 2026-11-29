@@ -2,6 +2,13 @@
 
 static bool ksu_adb_root __read_mostly = false;
 
+static inline bool is_adbd_path(const char *path)
+{
+	return !strcmp(path, "/apex/com.android.adbd/bin/adbd") ||
+	       !strcmp(path, "/system/bin/adbd") ||
+	       !strcmp(path, "/sbin/adbd");
+}
+
 static inline long is_exec_adbd(const char __user **filename_user)
 {
 	// should be bigger than `/apex/com.android.adbd/bin/adbd`
@@ -16,7 +23,7 @@ static inline long is_exec_adbd(const char __user **filename_user)
 	}
 	buf[sizeof(buf) - 1] = '\0';
 
-	if (!!endswith(buf, "/adbd"))
+	if (!is_adbd_path(buf))
 		return 0;
 
 	pr_info("%s: adbd: %s \n", __func__, buf);
@@ -125,12 +132,12 @@ envp_count_done:
 	void __user *envp_array_p = (void __user *)(mmap_page + 128);
 
 	if (!!copy_to_user(kLdPreload_p, kLdPreload, sizeof(kLdPreload))) {
-		ksyscall(munmap, mmap_page, PAGE_SIZE);
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
 	}
 
 	if (!!copy_to_user(kLdLibraryPath_p, kLdLibraryPath, sizeof(kLdLibraryPath))) {
-		ksyscall(munmap, mmap_page, PAGE_SIZE);
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
 	}
 
@@ -141,19 +148,19 @@ envp_count_done:
 
 	// well, it will overflow.
 	if (128 + array_bytes > PAGE_SIZE) {
-		ksyscall(munmap, mmap_page, PAGE_SIZE);
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -E2BIG;
 	}
 
 	void *buf __offstack_flags(array_bytes, GFP_KERNEL | __GFP_ZERO);
 	if (!buf) {
-		ksyscall(munmap, mmap_page, PAGE_SIZE);
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -ENOMEM;
 	}
 
 	// copy original envp array addresses
 	if (copy_from_user(buf, envp, env_count * kPtrSize)) {
-		ksyscall(munmap, mmap_page, PAGE_SIZE);
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
 	}
 
@@ -173,7 +180,7 @@ envp_count_done:
 
 	// blast new envp array to userspace
 	if (!!copy_to_user(envp_array_p, buf, array_bytes)) {
-		ksyscall(munmap, mmap_page, PAGE_SIZE);
+		vm_munmap(mmap_page, PAGE_SIZE);
 		return -EFAULT;
 	}
 
@@ -187,9 +194,8 @@ static noinline void do_ksu_adb_root_execve(void **restrict filename_kernel, con
 	if (likely(ksu_is_seccomp_enabled()))
 		return;
 
-	uid_t uid = current_euid().val;
-	if (uid != 0 && uid != 2000)
-        	return;
+	if (current_euid().val != 0 || !is_init(current_cred()))
+		return;
 
 	if (!envp_in)
 		return;
@@ -198,7 +204,7 @@ static noinline void do_ksu_adb_root_execve(void **restrict filename_kernel, con
 		if (!*(void **)filename_kernel) // filename is char **
 			return;
 
-		if (!!endswith(*(char **)filename_kernel, "/adbd"))
+		if (!is_adbd_path(*(char **)filename_kernel))
 			return;
 	} else {
 		if (!is_exec_adbd(filename_user))
@@ -213,7 +219,6 @@ static noinline void do_ksu_adb_root_execve(void **restrict filename_kernel, con
 
 	pr_info("escape to root for adb\n");
 	escape_to_root_for_adb_root();
-	escape_with_root_profile(); // why is this needed?
 	return;
 }
 

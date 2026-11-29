@@ -80,8 +80,12 @@ static noinline int ksu_stage_preinit_binary(void ***u_argv, void ***u_envp)
 	// runner has been loaded.
 	fd_install(fd, file);
 
-	char fd_path[32];
+	char fd_path[32] = { 0 };
 	int len = snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+	if (len <= 0 || len >= (int)sizeof(fd_path)) {
+		ksu_close_fd(fd);
+		return 0;
+	}
 
 	struct path p;
 	if (kern_path(fd_path, LOOKUP_FOLLOW, &p)) {
@@ -100,7 +104,7 @@ static noinline int ksu_stage_preinit_binary(void ***u_argv, void ***u_envp)
 
 	pr_info("preinit: mmap_page: 0x%lx \n", mmap_page);
 
-	if (!!copy_to_user((void *)mmap_page, fd_path, sizeof(fd_path)))
+	if (!!copy_to_user((void __user *)mmap_page, fd_path, (size_t)len + 1))
 		goto unmap_and_close;
 
 	void __user *argv = (void __user *)(const char __user **)*(void ***)u_argv;
@@ -149,7 +153,7 @@ ksyscall_exec:;
 		return 1;
 
 unmap_and_close: // not rly needed, but its ok.
-	ksyscall(munmap, mmap_page, PAGE_SIZE);
+	vm_munmap(mmap_page, PAGE_SIZE);
 	ksu_close_fd(fd);
 	return 0;
 }
@@ -195,6 +199,10 @@ static noinline int do_ksu_preinit_execve(void **filename_kernel, const char __u
 		pr_info("preinit: sys_execve: %s with selinux_setup! \n", INIT_PATH);
 	}
 
+	static bool preinit_triggered = false;
+	if (__atomic_exchange_n(&preinit_triggered, true, __ATOMIC_ACQ_REL))
+		return 0;
+
 	kthread_run(ksu_disable_preinit_branch, nullptr, "kthread");
 
 	return ksu_stage_preinit_binary((void ***)u_argv, (void ***)u_envp);
@@ -206,8 +214,6 @@ static inline int ksu_preinit_execve(void **filename_kernel, const char __user *
 		return do_ksu_preinit_execve(filename_kernel, filename_user, u_argv, u_envp);
 	return 0;
 }
-
-void ksu_preinit_release(void) { }
 
 void ksu_preinit_init(void)
 {

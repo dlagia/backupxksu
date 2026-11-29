@@ -133,7 +133,8 @@ int ksu_set_app_profile(struct app_profile *profile)
 	}
 
 	// only allow default non root profile
-	if (unlikely(profile->curr_uid == KSU_APP_PROFILE_PRESERVE_UID && strcmp(profile->key, "$") != 0)) {
+	if (unlikely(profile->curr_uid == KSU_APP_PROFILE_PRESERVE_UID &&
+		     (profile->allow_su || strcmp(profile->key, "$") != 0))) {
 		return -EINVAL;
 	}
 
@@ -191,7 +192,7 @@ out:
 
 	if (unlikely(profile->curr_uid == KSU_APP_PROFILE_PRESERVE_UID)) {
 		// set default non root profile
-		default_non_root_profile.umount_modules = profile->nrp_config.profile.umount_modules;
+		WRITE_ONCE(default_non_root_profile.umount_modules, profile->nrp_config.profile.umount_modules);
 	}
 
 out_unlock:
@@ -259,14 +260,14 @@ bool ksu_uid_should_umount(uid_t uid)
 	profile = ksu_get_app_profile(uid);
 	if (!profile) {
 		// no app profile found, it must be non root app
-		res = default_non_root_profile.umount_modules;
+		res = READ_ONCE(default_non_root_profile.umount_modules);
 	} else if (profile->allow_su) {
 		// if found and it is granted to su, we shouldn't umount for it
 		res = false;
 	} else {
 		// found an app profile
 		if (profile->nrp_config.use_default) {
-			res = default_non_root_profile.umount_modules;
+			res = READ_ONCE(default_non_root_profile.umount_modules);
 		} else {
 			res = profile->nrp_config.profile.umount_modules;
 		}
@@ -452,8 +453,8 @@ void ksu_load_allow_list()
 	// load allowlist now!
 	const struct cred *saved = override_creds(ksu_cred);
 	fp = filp_open(KERNEL_SU_ALLOWLIST, O_RDONLY, 0);
-	revert_creds(saved);
 	if (IS_ERR(fp)) {
+		revert_creds(saved);
 		pr_err("load_allow_list open file failed: %ld\n", PTR_ERR(fp));
 		return;
 	}
@@ -481,7 +482,7 @@ void ksu_load_allow_list()
 	app_profile_size = version < KSU_APP_PROFILE_VER ? kAppProfileSizePreV4 : sizeof(struct app_profile);
 
 	{
-		struct app_profile *profile __zoffstack(sizeof(*profile));
+		struct app_profile *profile __offstack_flags(sizeof(*profile), GFP_KERNEL | __GFP_ZERO);
 		if (!profile) {
 			pr_err("load_allow_list: alloc app_profile failed\n");
 			goto exit;
@@ -506,12 +507,14 @@ void ksu_load_allow_list()
 		}
 	}
 	filp_close(fp, 0);
+	revert_creds(saved);
 	if (version < KSU_APP_PROFILE_VER)
 		ksu_persistent_allow_list();
 	return;
 
 exit:
 	filp_close(fp, 0);
+	revert_creds(saved);
 }
 
 void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data)

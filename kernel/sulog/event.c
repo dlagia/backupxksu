@@ -102,7 +102,8 @@ static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst
 		return dst_len;
 	}
 
-	return ret + 1;
+	dst[ret - 1] = '\0';
+	return ret;
 }
 
 static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user, char *dst, __u32 dst_len)

@@ -42,7 +42,7 @@ setup_kernelsu() {
     test -d "$GKI_ROOT/KernelSU" || git clone https://github.com/dlagia/backupxksu KernelSU && echo "[+] Repository cloned."
     cd "$GKI_ROOT/KernelSU"
     git stash && echo "[-] Stashed current changes."
-    if [ "$(git status | grep -Po 'v\d+(\.\d+)*' | head -n1)" ]; then
+    if [ "$(git status | grep -Eo 'v[0-9]+(\.[0-9]+)*' | head -n1)" ]; then
         git checkout final && echo "[-] Switched to final branch."
     fi
     git pull && echo "[+] Repository updated."

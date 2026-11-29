@@ -440,14 +440,16 @@ typedef unsigned __int128 uint128_t;
 #define __ksu_dummy_var __ksu_generate_dummy(_ksu_dummy_, __COUNTER__)
 
 // scoped lock, mutex
+static inline struct mutex *__ksu_mutex_lock(struct mutex *m) { mutex_lock(m); return m; }
 static inline void mutex_unlock_byref(struct mutex **m) { mutex_unlock(*m); }
 #define deferred_mutex_unlock(lock)	struct mutex *__ksu_dummy_var __cleanup(mutex_unlock_byref) = (lock)
-#define guarded_mutex_lock(lock)	mutex_lock(lock); deferred_mutex_unlock(lock)
+#define guarded_mutex_lock(lock)	struct mutex *__ksu_dummy_var __cleanup(mutex_unlock_byref) = __ksu_mutex_lock(lock)
 
 // scoped lock, spinlock
+static inline spinlock_t *__ksu_spin_lock(spinlock_t *lock) { spin_lock(lock); return lock; }
 static inline void spin_unlock_byref(spinlock_t **lock) { spin_unlock(*lock); }
 #define deferred_spin_unlock(lock)	spinlock_t *__ksu_dummy_var __cleanup(spin_unlock_byref) = (lock)
-#define guarded_spin_lock(lock)		spin_lock(lock); deferred_spin_unlock(lock)
+#define guarded_spin_lock(lock)		spinlock_t *__ksu_dummy_var __cleanup(spin_unlock_byref) = __ksu_spin_lock(lock)
 
 // scoped allocations and basic stack offload.
 static inline void kfree_byref(void *buf) { kfree(*(void **)buf); }
@@ -492,16 +494,28 @@ static inline void kfree_byref(void *buf) { kfree(*(void **)buf); }
  *
  */
 #if defined(CONFIG_KSU_NOPRINTK) && !defined(CONFIG_KSU_DEBUG)
-#define pr_emerg(...)	do { } while (0)
-#define pr_alert(...)	do { } while (0)
-#define pr_crit(f...)	do { } while (0)
-#define pr_err(...)	do { } while (0)
-#define pr_warn(...)	do { } while (0)
-#define pr_notice(...)	do { } while (0)
-#define pr_info(...)	do { } while (0)
-#define pr_debug(...)	do { } while (0)
-#define pr_devel(...)	do { } while (0)
-#define printk(...)	do { } while (0)
+#define pr_emerg(...)		do { } while (0)
+#define pr_alert(...)		do { } while (0)
+#define pr_crit(...)		do { } while (0)
+#define pr_err(...)		do { } while (0)
+#define pr_warn(...)		do { } while (0)
+#define pr_notice(...)		do { } while (0)
+#define pr_info(...)		do { } while (0)
+#define pr_debug(...)		do { } while (0)
+#define pr_devel(...)		do { } while (0)
+#define printk(...)		do { } while (0)
+#ifdef pr_info_ratelimited
+#undef pr_info_ratelimited
+#endif
+#define pr_info_ratelimited(...)	do { } while (0)
+#ifdef pr_err_ratelimited
+#undef pr_err_ratelimited
+#endif
+#define pr_err_ratelimited(...)		do { } while (0)
+#ifdef printk_ratelimited
+#undef printk_ratelimited
+#endif
+#define printk_ratelimited(...)		do { } while (0)
 #endif // CONFIG_KSU_NOPRINTK && !CONFIG_KSU_DEBUG
 
 // no ratelimit

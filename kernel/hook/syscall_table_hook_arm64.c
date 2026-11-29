@@ -111,7 +111,8 @@ asmlinkage long hook_aarch64_newfstat_ret(const struct pt_regs *regs)
 	struct stat __user **statbuf = (struct stat __user **)&regs->regs[1];
 
 	long ret = __arm64_sys_newfstat(regs);
-	ksu_handle_newfstat_ret(fd, statbuf);
+	if (!ret)
+		ksu_handle_newfstat_ret(fd, statbuf);
 	return ret;
 }
 
@@ -126,7 +127,7 @@ asmlinkage long hook_aarch64_read(const struct pt_regs *regs)
 	return __arm64_sys_read(regs);
 }
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 extern long __arm64_sys_reboot(const struct pt_regs *regs);
 static syscall_fn_t armeabi_reboot __read_mostly = nullptr;
 asmlinkage long hook_armeabi_reboot(const struct pt_regs *regs)
@@ -197,7 +198,8 @@ asmlinkage long hook_armeabi_fstat64_ret(const struct pt_regs *regs)
 	struct stat64 __user **statbuf = (struct stat64 __user **)&regs->regs[1];
 
 	long ret = __arm64_sys_fstat64(regs);
-	ksu_handle_fstat64_ret(fd, statbuf);
+	if (!ret)
+		ksu_handle_fstat64_ret(fd, statbuf);
 	return ret;
 }
 
@@ -211,7 +213,7 @@ asmlinkage long hook_armeabi_read(const struct pt_regs *regs)
 	return __arm64_sys_read(regs);
 }
 
-#endif // CONFIG_COMPAT
+#endif // KSU_HOOK_COMPAT
 
 #else // END OF 4.19+ SYSCALL HANDLERS
 
@@ -260,7 +262,8 @@ asmlinkage long hook_aarch64_newfstat_ret(unsigned int fd, struct stat __user * 
 {
 	// we handle it like rp
 	long ret = sys_newfstat(fd, statbuf);
-	ksu_handle_newfstat_ret(&fd, &statbuf);
+	if (!ret)
+		ksu_handle_newfstat_ret(&fd, &statbuf);
 	return ret;
 }
 
@@ -271,7 +274,7 @@ asmlinkage long hook_aarch64_read(unsigned int fd, char __user *buf, size_t coun
 	return sys_read(fd, buf, count);
 }
 
-#ifdef CONFIG_COMPAT
+#ifdef KSU_HOOK_COMPAT
 static void *armeabi_reboot __read_mostly = nullptr;
 asmlinkage long hook_armeabi_reboot(int magic1, int magic2, unsigned int cmd, void __user *arg)
 {
@@ -322,7 +325,8 @@ asmlinkage long hook_armeabi_fstat64_ret(unsigned long fd, struct stat64 __user 
 
 	// we handle it like rp
 	long ret = sys_fstat64(fd, statbuf);
-	ksu_handle_fstat64_ret(&fd, &statbuf);
+	if (!ret)
+		ksu_handle_fstat64_ret(&fd, &statbuf);
 	return ret;
 }
 
@@ -333,7 +337,7 @@ asmlinkage long hook_armeabi_read(unsigned int fd, char __user *buf, size_t coun
 	return sys_read(fd, buf, count);
 }
 
-#endif // CONFIG_COMPAT
+#endif // KSU_HOOK_COMPAT
 
 #endif // SYSCALL HANDLERS
 
@@ -351,7 +355,7 @@ loop_start:
 	restore_syscall((void *)&aarch64_newfstat, __AARCH64_newfstat, (void *)hook_aarch64_newfstat_ret, native_sct);
 	restore_syscall((void *)&aarch64_read, __AARCH64_read, (void *)hook_aarch64_read, native_sct);
 
-#if defined(CONFIG_COMPAT)
+#if defined(KSU_HOOK_COMPAT)
 	restore_syscall((void *)&armeabi_fstat64, __ARMEABI_fstat64, (void *)hook_armeabi_fstat64_ret, compat_sct);
 	restore_syscall((void *)&armeabi_read, __ARMEABI_read, (void *)hook_armeabi_read, compat_sct);
 #endif
@@ -372,7 +376,7 @@ static void syscall_table_sucompat_enable()
 	replace_syscall((void *)&aarch64_faccessat, __AARCH64_faccessat, (void *)hook_aarch64_faccessat, native_sct);
 	replace_syscall((void *)&aarch64_newfstatat, __AARCH64_newfstatat, (void *)hook_aarch64_newfstatat, native_sct);
 
-#if defined(CONFIG_COMPAT)
+#if defined(KSU_HOOK_COMPAT)
 	replace_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
 	replace_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, compat_sct);
@@ -387,14 +391,36 @@ static void syscall_table_sucompat_disable()
 {
 	guarded_mutex_lock(&sucompat_toggle_mutex);
 
+#ifdef CONFIG_KSU_FEATURE_ADBROOT
+	if (!ksu_adb_root) {
+		restore_syscall((void *)&aarch64_execve, __AARCH64_execve, (void *)hook_aarch64_execve, native_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		restore_syscall((void *)&aarch64_execveat, __AARCH64_execveat, (void *)hook_aarch64_execveat, native_sct);
+#endif
+	}
+#else
 	restore_syscall((void *)&aarch64_execve, __AARCH64_execve, (void *)hook_aarch64_execve, native_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
 	restore_syscall((void *)&aarch64_execveat, __AARCH64_execveat, (void *)hook_aarch64_execveat, native_sct);
+#endif
+#endif
 	restore_syscall((void *)&aarch64_faccessat, __AARCH64_faccessat, (void *)hook_aarch64_faccessat, native_sct);
 	restore_syscall((void *)&aarch64_newfstatat, __AARCH64_newfstatat, (void *)hook_aarch64_newfstatat, native_sct);
 
-#if defined(CONFIG_COMPAT)
+#if defined(KSU_HOOK_COMPAT)
+#ifdef CONFIG_KSU_FEATURE_ADBROOT
+	if (!ksu_adb_root) {
+		restore_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
+		restore_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, compat_sct);
+#endif
+	}
+#else
 	restore_syscall((void *)&armeabi_execve, __ARMEABI_execve, (void *)hook_armeabi_execve, compat_sct);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 19, 0) || defined(__NR_execveat)
 	restore_syscall((void *)&armeabi_execveat, __ARMEABI_execveat, (void *)hook_armeabi_execveat, compat_sct);
+#endif
+#endif
 	restore_syscall((void *)&armeabi_faccessat, __ARMEABI_faccessat, (void *)hook_armeabi_faccessat, compat_sct);
 	restore_syscall((void *)&armeabi_fstatat64, __ARMEABI_fstatat64, (void *)hook_armeabi_fstatat64, compat_sct);
 #endif
@@ -406,14 +432,14 @@ static void syscall_table_ksud_hook_init()
 	replace_syscall((void *)&aarch64_newfstat, __AARCH64_newfstat, (void *)hook_aarch64_newfstat_ret, native_sct);
 	replace_syscall((void *)&aarch64_read, __AARCH64_read, (void *)hook_aarch64_read, native_sct);
 
-#if defined(CONFIG_COMPAT)
+#if defined(KSU_HOOK_COMPAT)
 	replace_syscall((void *)&armeabi_reboot, __ARMEABI_reboot, (void *)hook_armeabi_reboot, compat_sct);
 	replace_syscall((void *)&armeabi_fstat64, __ARMEABI_fstat64, (void *)hook_armeabi_fstat64_ret, compat_sct);
 	replace_syscall((void *)&armeabi_read, __ARMEABI_read, (void *)hook_armeabi_read, compat_sct);
 #endif // COMPAT
 
 	// start unreg kthread
-	kthread_run(ksu_syscall_table_restore, NULL, "unhook");
+	kthread_run(ksu_syscall_table_restore, NULL, "kthread");
 }
 
 static __init int ksu_syscall_table_hook_init()

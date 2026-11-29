@@ -53,7 +53,7 @@ static noinline void ksu_rename_observer_slow(struct dentry *old_dentry, struct 
 	if (!strnstr(buf, "/system/packages.list", max_len))
 		return;
 
-	pr_info("renameat: %s -> %s, new path: %s\n", old_dentry->d_iname, new_dentry->d_iname, buf);
+	pr_info("renameat: %s -> %s, new path: %s\n", old_dentry->d_name.name, new_dentry->d_name.name, buf);
 	track_throne(false);
 	return;
 }
@@ -105,7 +105,7 @@ static inline void ksu_rename_observer(struct dentry *old_dentry, struct dentry 
 	if (unlikely((void *)new_dentry->d_parent->d_inode != cached_inode))
 		goto slow_path;
 
-	pr_info("renameat: %s -> %s, /data/system d_inode: 0x%lx \n", old_dentry->d_iname, new_dentry->d_iname, (uintptr_t)cached_inode);
+	pr_info("renameat: %s -> %s, /data/system d_inode: 0x%lx \n", old_dentry->d_name.name, new_dentry->d_name.name, (uintptr_t)cached_inode);
 	track_throne(false);
 	return;
 

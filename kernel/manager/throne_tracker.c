@@ -24,7 +24,7 @@ struct uid_data {
 	char package[KSU_MAX_PACKAGE_NAME];
 };
 
-static void crown_manager(const char *apk, struct list_head *uid_data)
+static noinline void crown_manager(const char *apk, struct list_head *uid_data)
 {
 	struct list_head *list = (struct list_head *)uid_data;
 	struct uid_data *np;
@@ -84,7 +84,7 @@ struct my_dir_context {
 #define FILLDIR_ACTOR_STOP -EINVAL
 #endif
 
-static bool maybe_manager_apk_dir(const char *path)
+static noinline bool maybe_manager_apk_dir(const char *path)
 {
 	_Static_assert(sizeof(KSU_PACKAGE_NAME) < KSU_MAX_PACKAGE_NAME, "KSU_PACKAGE_NAME too long!");
 	char pkg[KSU_MAX_PACKAGE_NAME];
@@ -151,7 +151,6 @@ static FILLDIR_RETURN_TYPE my_actor(MY_ACTOR_CTX_ARG, const char *name, int name
 	if (d_type == DT_REG && namelen == 8 && !memcmp(name, "base.apk", 8)) {
 		if (maybe_manager_apk_dir(my_ctx->parent_dir)) {
 			snprintf(candidate_path, DATA_PATH_LEN, "%s/%.*s", my_ctx->parent_dir, namelen, name);
-			strcpy(cached_manager_apk_path, candidate_path);
 		}
 		// As soon as we met the base.apk, we can stop
 		return FILLDIR_ACTOR_STOP;
@@ -226,16 +225,18 @@ static noinline void search_manager(const char *path, int depth, struct list_hea
 			if (!candidate_path[0])
 				goto skip_iterate;
 
-			// As soon as we get the manager apk path, we can stop
-			stop = 1;
-
 			bool is_manager = is_manager_apk(candidate_path);
 			pr_info("Found manager base.apk at path: %s, is_manager: %d\n", candidate_path, is_manager);
 
-			// Only crown if signature verification pass
-			if (unlikely(!is_manager))
+			// Only crown if signature verification pass; keep scanning on mismatch
+			if (unlikely(!is_manager)) {
+				candidate_path[0] = '\0';
 				goto skip_iterate;
+			}
 
+			// Cache path and stop only after signature verification passes
+			strscpy(cached_manager_apk_path, candidate_path, sizeof(cached_manager_apk_path));
+			stop = 1;
 			crown_manager(candidate_path, uid_data);
 
 		skip_iterate:
@@ -263,9 +264,15 @@ static bool is_uid_exist(uid_t uid, char *package, void *data)
 
 static void throne_tracker_fn(bool prune_only)
 {
+	const struct cred *saved = NULL;
+	if (ksu_cred && !is_ksu_domain())
+		saved = override_creds(ksu_cred);
+
 	struct file *fp = filp_open(SYSTEM_PACKAGES_LIST_PATH, O_RDONLY, 0);
 	if (IS_ERR(fp)) {
 		pr_err("%s: open " SYSTEM_PACKAGES_LIST_PATH " failed: %ld\n", __func__, PTR_ERR(fp));
+		if (saved)
+			revert_creds(saved);
 		return;
 	}
 
@@ -389,19 +396,17 @@ out:
 	list_for_each_entry_safe (np, n, &uid_list, list) {
 		list_del(&np->list);
 		kfree(np);
-	}	
+	}
+	if (saved)
+		revert_creds(saved);
 }
 
-static int throne_tracker_thread(void *data)
+static bool wait_for_packages_list_ready(void)
 {
-	// now de-void it here
-	bool prune_only = (bool)data;
-
-	pr_info("throne_tracker: pid: %d started\n", current->pid);
-
-	guarded_mutex_lock(&throne_tracker_mutex);
-
+	const struct cred *saved = ksu_cred ? override_creds(ksu_cred) : NULL;
 	int tries = 0;
+	bool ready = true;
+
 test_tmp:
 	if (!is_file_existing("/data/system/packages.list.tmp"))
 		goto test_list;
@@ -421,11 +426,12 @@ test_list:
 	tries = 0;
 test_list_loop:
 	if (is_file_stable(SYSTEM_PACKAGES_LIST_PATH))
-		goto start_tt;
+		goto out;
 
 	if (++tries > 150) {
 		pr_warn("throne_tracker: packages.list unstable timeout, aborting\n");
-		return 0;
+		ready = false;
+		goto out;
 	}
 
 	if (IS_ENABLED(CONFIG_KSU_DEBUG))
@@ -434,7 +440,24 @@ test_list_loop:
 	msleep(20); // yield
 	goto test_list_loop;
 
-start_tt:
+out:
+	if (saved)
+		revert_creds(saved);
+	return ready;
+}
+
+static int throne_tracker_thread(void *data)
+{
+	// now de-void it here
+	bool prune_only = (bool)data;
+
+	pr_info("throne_tracker: pid: %d started\n", current->pid);
+
+	guarded_mutex_lock(&throne_tracker_mutex);
+
+	if (!wait_for_packages_list_ready())
+		return 0;
+
 	// lessen that window where user opens manager right away, yet its not crowned
 	set_user_nice(current, -10);
 

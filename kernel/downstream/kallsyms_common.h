@@ -46,7 +46,8 @@ static inline void *old_kvrealloc(const void *p, size_t oldsize, size_t newsize,
 	newp = kvmalloc(newsize, flags);
 	if (!newp)
 		return nullptr;
-	memcpy(newp, p, oldsize);
+	if (p && oldsize)
+		memcpy(newp, p, oldsize);
 	kvfree(p);
 	return newp;
 }
@@ -87,7 +88,7 @@ skip_anti_dup:;
 	if (!new_array)
 		return;
 
-	pr_info("%s: hash array resized! %ld -> %ld bytes \n", __func__, old_sz, new_sz);
+	pr_info("%s: hash array resized! %zu -> %zu bytes \n", __func__, old_sz, new_sz);
 	kallsyms_hash_array = new_array;
 	kallsyms_hash_array_capacity = new_cap;
 	entries = kallsyms_hash_array;
@@ -119,7 +120,7 @@ __weak int sprint_symbol_no_offset(char *buffer, unsigned long address)
 /**
  *  kallsyms_lookup_size_offset from sprint_symbol actually
  */
-static int compat_kallsyms_lookup_size_offset(unsigned long addr, unsigned long *symbolsize, unsigned long *offset)
+static noinline int compat_kallsyms_lookup_size_offset(unsigned long addr, unsigned long *symbolsize, unsigned long *offset)
 {
 	char buf[KSYM_SYMBOL_LEN];
 	unsigned long u_sz;
@@ -192,12 +193,31 @@ static noinline void dotted_kallsyms_build_hash_array(void)
 
 scan_start:
 	iter_count++;
+	if (!(iter_count & 0xfff))
+		cond_resched();
 
-	char *slash = nullptr;
+	unsigned long sym_off = 0;
+	unsigned long sym_sz = sizeof(uint32_t);
 	if (sprint_symbol(symbol_buf, curr) <= 0)
 		goto step_up;
 
-	slash = strchr(symbol_buf, '/');
+	char *slash = strchr(symbol_buf, '/');
+	if (slash) {
+		if (kstrtoul(slash + 1, 0, &sym_sz) || !sym_sz)
+			sym_sz = sizeof(uint32_t);
+		*slash = '\0';
+	}
+
+	char *plus = strchr(symbol_buf, '+');
+	if (plus) {
+		if (kstrtoul(plus + 1, 0, &sym_off))
+			sym_off = 0;
+		*plus = '\0';
+	}
+
+	// skip mid-symbol addresses; step straight to the next symbol boundary
+	if (sym_off)
+		goto step_up;
 
 	// however we should not use cfi_jt for this
 	// what we want is the target of that cfi_jt
@@ -226,11 +246,11 @@ scan_start:
 	insert_to_kallsyms_array(symbol_buf, curr);
 
 step_up:;
-	unsigned long sym_sz = sizeof(uint32_t);
-	if (slash && (!!kstrtoul(slash + 1, 0, &sym_sz) || !sym_sz))
-		sym_sz = sizeof(uint32_t);
+	unsigned long step = (sym_sz > sym_off) ? (sym_sz - sym_off) : sizeof(uint32_t);
+	if (step < sizeof(uint32_t))
+		step = sizeof(uint32_t);
 
-	curr = curr + sym_sz;
+	curr = curr + step;
 	if (curr < end)
 		goto scan_start;
 
@@ -335,7 +355,7 @@ static __nocfi int ksu_kallsyms_on_each_symbol(void *cb, void *data)
 #define kallsyms_on_each_symbol(cb, data) ksu_kallsyms_on_each_symbol((void *)cb, data)
 #endif
 
-static uintptr_t try_kallsyms_on_each_symbol(const char *name)
+static noinline uintptr_t try_kallsyms_on_each_symbol(const char *name)
 {
 	struct lookup_args args;
 	args.target_name = name;
@@ -349,7 +369,7 @@ static uintptr_t try_kallsyms_on_each_symbol(const char *name)
 }
 
 #ifdef CONFIG_KPROBES // kprobes based symbol resolver.
-static uintptr_t kp_kallsyms_lookup_name(const char *name)
+static noinline uintptr_t kp_kallsyms_lookup_name(const char *name)
 {
 	struct kprobe kp = { .symbol_name = name };
 	if (!!register_kprobe(&kp))
@@ -522,7 +542,7 @@ static void dotted_kallsyms_destroy_hash_array(void)
 	if (!kallsyms_hash_array)
 		return;
 
-	pr_info("%s: addr: 0x%lx entries: %u capacity: %u\n", __func__, (uintptr_t)kallsyms_hash_array, kallsyms_hash_array_entry_count, kallsyms_hash_array_capacity);
+	pr_info("%s: addr: 0x%lx entries: %zu capacity: %zu\n", __func__, (uintptr_t)kallsyms_hash_array, kallsyms_hash_array_entry_count, kallsyms_hash_array_capacity);
 
 	memzero_explicit(kallsyms_hash_array, kallsyms_hash_array_entry_count * sizeof(struct symbol_hash_entry));
 

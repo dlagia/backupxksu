@@ -514,6 +514,42 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
 	}
 }
 
+#define KSU_SEPOL_CMD_OK_FLAG 0x80000000U
+
+static void sepol_track_applied_batch(u8 *payload, u64 data_len)
+{
+	struct sepol_batch_cursor cursor = {
+		.cur = payload,
+		.end = payload + (size_t)data_len,
+	};
+
+	while (cursor.cur < cursor.end) {
+		struct sepol_data header;
+		const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
+		int expected_argc;
+		u32 arg_index;
+		bool applied;
+
+		if (sepol_read_cmd_header(&cursor, &header) < 0)
+			break;
+
+		applied = !!(header.cmd & KSU_SEPOL_CMD_OK_FLAG);
+		header.cmd &= ~KSU_SEPOL_CMD_OK_FLAG;
+
+		expected_argc = sepol_expected_argc(header.cmd);
+		if (expected_argc < 0 || expected_argc > KSU_SEPOLICY_MAX_ARGS)
+			break;
+
+		for (arg_index = 0; arg_index < (u32)expected_argc; arg_index++) {
+			if (sepol_read_string(&cursor, &args[arg_index]) < 0)
+				return;
+		}
+
+		if (applied)
+			ksu_add_shit_to_list(header.cmd, args);
+	}
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
@@ -567,6 +603,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	while (cursor.cur < cursor.end) {
 		struct sepol_data header;
 		const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
+		u8 *cmd_pos = (u8 *)cursor.cur;
 		int expected_argc;
 		u32 arg_index;
 
@@ -595,8 +632,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		if (ret < 0) {
 			pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
 		} else {
+			u32 marked_cmd = header.cmd | KSU_SEPOL_CMD_OK_FLAG;
 			success_cmd_count++;
-			ksu_add_shit_to_list(header.cmd, args);
+			memcpy(cmd_pos, &marked_cmd, sizeof(marked_cmd));
 		}
 		cmd_index++;
 	}
@@ -607,6 +645,8 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ksu_destroy_sepolicy(old_pol);
 
 	reset_avc_cache(pol->latest_granting);
+	if (success_cmd_count > 0)
+		sepol_track_applied_batch(payload, data_len);
 	ret = success_cmd_count;
 	goto out_unlock;
 
@@ -627,8 +667,6 @@ struct handle_sepolicy_args {
 	u64 ctx_data_len;
 };
 
-#define KSU_SEPOL_CMD_OK_FLAG 0x80000000U
-
 static int handle_sepolicy_fn(void *data)
 {
 	struct sepol_batch_cursor cursor;
@@ -647,7 +685,7 @@ static int handle_sepolicy_fn(void *data)
 	while (cursor.cur < cursor.end) {
 		struct sepol_data header;
 		const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
-		u8 *cmd_pos = cursor.cur;
+		u8 *cmd_pos = (u8 *)cursor.cur;
 		int expected_argc;
 		int cmd_ret;
 		u32 arg_index;
@@ -690,40 +728,6 @@ static int handle_sepolicy_fn(void *data)
 out:
 	*(int *)(ctx->ctx_success_cmd_count) = success_cmd_count;
 	return ret;
-}
-
-static void sepol_track_applied_batch(u8 *payload, u64 data_len)
-{
-	struct sepol_batch_cursor cursor = {
-		.cur = payload,
-		.end = payload + (size_t)data_len,
-	};
-
-	while (cursor.cur < cursor.end) {
-		struct sepol_data header;
-		const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
-		int expected_argc;
-		u32 arg_index;
-		bool applied;
-
-		if (sepol_read_cmd_header(&cursor, &header) < 0)
-			break;
-
-		applied = !!(header.cmd & KSU_SEPOL_CMD_OK_FLAG);
-		header.cmd &= ~KSU_SEPOL_CMD_OK_FLAG;
-
-		expected_argc = sepol_expected_argc(header.cmd);
-		if (expected_argc < 0 || expected_argc > KSU_SEPOLICY_MAX_ARGS)
-			break;
-
-		for (arg_index = 0; arg_index < (u32)expected_argc; arg_index++) {
-			if (sepol_read_string(&cursor, &args[arg_index]) < 0)
-				return;
-		}
-
-		if (applied)
-			ksu_add_shit_to_list(header.cmd, args);
-	}
 }
 
 int handle_sepolicy(void __user *user_data, u64 data_len)
