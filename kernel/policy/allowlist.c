@@ -446,8 +446,8 @@ void ksu_load_allow_list()
 	loff_t off = 0;
 	ssize_t ret = 0;
 	struct file *fp = NULL;
-	u32 magic;
-	u32 version;
+	u32 magic = 0;
+	u32 version = 0;
 	size_t app_profile_size;
 
 	// load allowlist now!
