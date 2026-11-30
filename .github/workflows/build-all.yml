@@ -2994,7 +2994,9 @@ jobs:
             exit 1
           fi
           grep -qx 'CONFIG_LOCALVERSION="-perf"' out/.config
-          ! grep -q '^CONFIG_LOCALVERSION_AUTO=y$' out/.config
+          if grep -q '^CONFIG_LOCALVERSION_AUTO=y$' out/.config; then
+            echo "ERROR: CONFIG_LOCALVERSION_AUTO=y aktif"; exit 1
+          fi
           grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' out/.config
           grep -q '^CONFIG_DEFAULT_NET_SCH="fq"$' out/.config
           grep -q '^CONFIG_BUILD_ARM64_APPENDED_KERNEL_IMAGE_NAME="Image.gz-dtb"$' out/.config
@@ -3342,13 +3344,9 @@ jobs:
           do.systemless=1
           do.cleanup=1
           do.cleanuponabort=0
-          device.name1=fleur
-          device.name2=miel
-          device.name3=sea
-          device.name4=ocean
-          device.name5=rosemary
-          device.name6=secret
-          device.name7=maltose
+          device.name1=rosemary
+          device.name2=secret
+          device.name3=maltose
           supported.versions=11.0-14.0
           supported.patchlevels=
           '; } # end properties
