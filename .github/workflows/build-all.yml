@@ -323,6 +323,59 @@ jobs:
           echo "== 7 pin eksternal yang dipakai build ini =="
           sed 's/^/  /' /tmp/pins.export
 
+      # runner_xxd.h = biner PID 1 preinit yang ditanam preinit.c ke kernel.
+      # Sumbernya runner.c; tanpa penjaga ini blob bisa basi diam-diam (kasus
+      # 0579a8ad: runner.c diubah, blob tetap 53f21167). Zig dikunci versi +
+      # SHA256 (aksi setup-zig pihak ketiga diblokir sha_pinning repo ini).
+      # Blob beda = build GAGAL + blob baru diunggah sebagai artefak
+      # runner-xxd-baru untuk di-commit; biner baru WAJIB diuji flash.
+      - name: Susun ulang preinit runner (zig) & cocokkan runner_xxd.h
+        working-directory: src-ksu/kernel/preinit/runner
+        env:
+          ZIG_VER: '0.17.1'
+          ZIG_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
+        run: |
+          set -euo pipefail
+          ZIG_TAR="zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          OK=0
+          for i in 1 2 3; do
+            if curl -fsSL --retry 3 -o "/tmp/${ZIG_TAR}" \
+                 "https://ziglang.org/download/${ZIG_VER}/${ZIG_TAR}"; then
+              OK=1; break
+            fi
+            sleep $((i * 10))
+          done
+          test "$OK" = 1 || { echo "ERROR: gagal mengunduh ${ZIG_TAR}"; exit 1; }
+          echo "${ZIG_SHA256}  /tmp/${ZIG_TAR}" | sha256sum -c -
+          mkdir -p /tmp/zig
+          tar -xJf "/tmp/${ZIG_TAR}" -C /tmp/zig --strip-components=1
+          export PATH="/tmp/zig:$PATH"
+          test "$(zig version)" = "$ZIG_VER" || { echo "ERROR: zig version $(zig version) != $ZIG_VER"; exit 1; }
+          command -v xxd >/dev/null || { echo "ERROR: xxd tidak tersedia"; exit 1; }
+
+          cp runner_xxd.h /tmp/runner_xxd.h.repo
+          make -B
+          test -s runner_xxd.h
+          echo "repo : $(tail -n1 /tmp/runner_xxd.h.repo)"
+          echo "baru : $(tail -n1 runner_xxd.h)"
+          if ! cmp -s runner_xxd.h /tmp/runner_xxd.h.repo; then
+            mkdir -p /tmp/runner-xxd-baru
+            cp runner_xxd.h /tmp/runner-xxd-baru/runner_xxd.h
+            echo "RUNNER_BASI=1" >> "$GITHUB_ENV"
+            echo "::error::runner_xxd.h tidak cocok dengan runner.c (zig ${ZIG_VER}). Commit artefak runner-xxd-baru ke kernel/preinit/runner/runner_xxd.h lalu uji flash."
+            exit 1
+          fi
+          echo "OK: runner_xxd.h identik dengan hasil susun ulang runner.c (zig ${ZIG_VER})"
+
+      - name: Upload runner_xxd.h baru (hanya saat blob basi)
+        if: ${{ failure() && env.RUNNER_BASI == '1' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-xxd-baru
+          path: /tmp/runner-xxd-baru/runner_xxd.h
+          retention-days: 14
+          if-no-files-found: error
+
       - name: Pasang dependency build kernel
         run: |
           for i in 1 2 3; do
