@@ -96,7 +96,7 @@ Setiap build hijau otomatis menyimpan tarball 6 pin eksternal ke rilis **`arsip-
 Untuk pemulihan permanen jika suatu repo upstream dihapus total:
 1. Unduh `<komponen>-<sha12>.tar.gz` dari rilis `arsip-sumber`.
 2. Ekstrak, dorong ke repo cadangan milik Anda sendiri (`git init && git add -A && git commit && git push`).
-3. Perbarui URL repo di `.github/workflows/build-all.yml`, `pin-watch.yml`, `naikkan-pin.yml`, dan SHA barunya di `pins.env`.
+3. Perbarui URL repo di `.github/workflows/build-all.yml`, `pin-watch.yml`, `naikkan-pin.yml`, `cek-kesehatan.yml` (khusus Najip), dan SHA barunya di `pins.env`.
 4. Jalankan **Audit & Cek Kesehatan Mandiri** untuk memastikan semua cocok sebelum membangun.
 
 ---
