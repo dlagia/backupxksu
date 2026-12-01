@@ -805,6 +805,18 @@ jobs:
               if c != n:
                   sys.exit("susfs-fix: anchor '%s' ketemu %d kali (harus %d) di %s" % (label, c, n, path))
 
+          CFU_BLK = ("\tif (copy_from_user(&info, (struct %s __user*)*user_info, sizeof(info))) {\n"
+                     "\t\tinfo.err = -EFAULT;\n"
+                     "\t\tgoto out_copy_to_user;\n"
+                     "\t}\n")
+          NUL_TERM_LINE = "\tinfo.%s[sizeof(info.%s) - 1] = '\\0';\n"
+          NUL_TERM_SITES = (
+              ("st_susfs_sus_path", 2, ("target_pathname",)),
+              ("st_susfs_sus_kstat", 2, ("target_pathname",)),
+              ("st_susfs_open_redirect", 1, ("target_pathname", "redirected_pathname")),
+              ("st_susfs_sus_map", 1, ("target_pathname",)),
+          )
+
           MNT_PAT = r'^[ \t]*stat->mnt_id = real_mount\(path->mnt\)->mnt_id;\n'
           def fix_stat(s):
               changed = False
@@ -1314,6 +1326,18 @@ jobs:
                           break
                   else:
                       need(s, old_h, 'fs/susfs.c', lbl)
+              # 7. copy_from_user() tidak menjamin pathname berakhiran NUL: tanpa ini kern_path/strcmp/LOGE
+              #    membaca lewat struct di stack, dan redirected_pathname open_redirect yang disimpan di hash
+              #    dibaca lewat batas heap pada setiap readlink/open.
+              for st, n, fields in NUL_TERM_SITES:
+                  blk = CFU_BLK % st
+                  term = "".join(NUL_TERM_LINE % (f, f) for f in fields)
+                  if s.count(blk + term) == n:
+                      continue
+                  need(s, blk, 'fs/susfs.c', f'{st} copy_from_user', n=n)
+                  s = s.replace(blk, blk + term)
+                  print(f"susfs.c: {st} memaksa NUL pada {', '.join(fields)} ({n}x)")
+                  changed = True
               return s if changed else None
 
           def fix_avc_leak(s):
@@ -1600,6 +1624,9 @@ jobs:
           su = rd('fs/susfs.c')
           if '#include <linux/security.h>' not in su: err.append("fs/susfs.c tanpa <linux/security.h>")
           if CALL_BAD in su: err.append("fs/susfs.c call 2-argumen")
+          for _st, _n, _f in NUL_TERM_SITES:
+              if su.count(CFU_BLK % _st + "".join(NUL_TERM_LINE % (x, x) for x in _f)) != _n:
+                  err.append(f"fs/susfs.c {_st} pathname belum dipaksa berakhiran NUL")
           for _m in ('SUSFS_LOGI_RL', 'SUSFS_LOGE_RL'):
               if su.count('#define %s(' % _m) != 2:
                   err.append(f"fs/susfs.c {_m} tidak terdefinisi di kedua cabang ENABLE_LOG")
