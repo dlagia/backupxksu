@@ -1435,6 +1435,41 @@ jobs:
               "\t\treturn vfsmnt;\n"
               "\t}\n"
           )
+          CLONE_MNT_FIXES = (
+              (
+                  "bit KSU_UNSHARED dipasang segera sesudah alokasi",
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "bypass_orig_flow:\n"
+                  "#endif\n"
+                  "\tif (!mnt)\n"
+                  "\t\treturn ERR_PTR(-ENOMEM);\n"
+                  "\n"
+                  "\tif (sb->s_op->clone_mnt_data) {\n",
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "bypass_orig_flow:\n"
+                  "#endif\n"
+                  "\tif (!mnt)\n"
+                  "\t\treturn ERR_PTR(-ENOMEM);\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "\t/* mnt_id dipinjam dari old: out_free tidak boleh meng-ida_remove-nya */\n"
+                  "\tif (unlikely(is_mnt_ksu_unshared))\n"
+                  "\t\tmnt->mnt.mnt_flags = VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "\n"
+                  "\tif (sb->s_op->clone_mnt_data) {\n",
+              ),
+              (
+                  "bit KSU_UNSHARED tidak diwariskan dari old",
+                  "\tif (unlikely(is_mnt_ksu_unshared))\n"
+                  "\t\tmnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+                  "\tif (unlikely(is_mnt_ksu_unshared))\n"
+                  "\t\tmnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;\n"
+                  "\telse\n"
+                  "\t\tmnt->mnt.mnt_flags &= ~VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+              ),
+          )
           def fix_namespace_ida(s):
               changed = False
               if "ida_get_new_above(&mnt_id_ida, DEFAULT_KSU_MNT_ID" not in s and "ida_simple_get(&mnt_id_ida" in s:
@@ -1446,6 +1481,17 @@ jobs:
                   need(s, VFS_MNT_OLD, 'fs/namespace.c', 'susfs_get_non_sus_vfsmnt_from_vfsmnt refcount')
                   print("namespace.c: perbaiki refcount & unlock_mount_hash sebelum mntput pada susfs_get_non_sus_vfsmnt_from_vfsmnt")
                   s = s.replace(VFS_MNT_OLD, VFS_MNT_NEW, 1)
+                  changed = True
+              # clone_mnt(): mnt_flags disalin dari old, jadi bit KSU_UNSHARED ikut ke clone biasa (bind,
+              # propagasi, unshare non-ksu) yang mnt_id-nya dari ida -> mnt_free_id() melewati ida_remove (bocor).
+              # Bit juga baru dipasang sesudah jalur out_free, sehingga kegagalan awal meng-ida_remove mnt_id
+              # milik mount asli yang masih hidup. Pasang bit segera sesudah alokasi & buang dari salinan lain.
+              for lbl, old, new in CLONE_MNT_FIXES:
+                  if new in s:
+                      continue
+                  need(s, old, 'fs/namespace.c', lbl)
+                  s = s.replace(old, new, 1)
+                  print(f"namespace.c: clone_mnt {lbl}")
                   changed = True
               return s if changed else None
 
@@ -1668,6 +1714,8 @@ jobs:
           if sp.count('spin_lock(&unnamed_dev_lock);') != sp.count('spin_unlock(&unnamed_dev_lock);'): err.append("fs/super.c lock tak seimbang")
           ns = rd('fs/namespace.c')
           if 'ida_simple_get(&mnt_id_ida' in ns: err.append("fs/namespace.c ida race")
+          for _lbl, _o, _n in CLONE_MNT_FIXES:
+              if _n not in ns: err.append(f"fs/namespace.c clone_mnt belum: {_lbl}")
           if VFS_MNT_OLD in ns: err.append("fs/namespace.c susfs_get_non_sus_vfsmnt_from_vfsmnt masih bocor/underflow refcount")
           if ns.count('spin_lock(&mnt_id_lock);') != ns.count('spin_unlock(&mnt_id_lock);'): err.append("fs/namespace.c lock tak seimbang")
           avc = rd('security/selinux/avc.c')
