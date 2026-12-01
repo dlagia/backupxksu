@@ -1646,6 +1646,30 @@ jobs:
           rw('fs/readdir.c', fix_readdir)
           rw('fs/proc/fd.c', fix_fd)
           rw('fs/notify/fdinfo.c', fix_fdinfo)
+
+          # fs/proc/base.c do_proc_readlink(): spoof OPEN_REDIRECT menerima buflen milik pengguna, padahal tmp
+          # adalah satu halaman. readlink /proc/<pid>/fd/N atau map_files dengan buffer lebih pendek dari nama
+          # palsu membuat spoof gagal (-ENAMETOOLONG) dan jatuh ke d_path -> path ASLI (terpotong) bocor.
+          # Isi tmp sampai PAGE_SIZE lalu potong ke buflen seperti jalur asli.
+          PROC_RL_OLD = (
+              "\t\tif (!susfs_open_redirect_spoof_do_proc_readlink(path->dentry->d_inode, tmp, buflen)) {\n"
+              "\t\t\tlen = strlen(tmp);\n"
+              "\t\t\tif (copy_to_user(buffer, tmp, len))\n"
+          )
+          PROC_RL_NEW = (
+              "\t\tif (!susfs_open_redirect_spoof_do_proc_readlink(path->dentry->d_inode, tmp, PAGE_SIZE)) {\n"
+              "\t\t\tlen = strlen(tmp);\n"
+              "\t\t\tif (len > buflen)\n"
+              "\t\t\t\tlen = buflen;\n"
+              "\t\t\tif (copy_to_user(buffer, tmp, len))\n"
+          )
+          def fix_proc_base(s):
+              if PROC_RL_NEW in s:
+                  return None
+              need(s, PROC_RL_OLD, 'fs/proc/base.c', 'do_proc_readlink OPEN_REDIRECT buflen')
+              print("proc/base.c: do_proc_readlink OPEN_REDIRECT isi tmp sampai PAGE_SIZE lalu potong ke buflen")
+              return s.replace(PROC_RL_OLD, PROC_RL_NEW, 1)
+          rw('fs/proc/base.c', fix_proc_base)
           rw('fs/super.c', fix_super_ida)
           rw('fs/namespace.c', fix_namespace_ida)
           rw('security/selinux/avc.c', fix_avc_leak)
@@ -1707,6 +1731,8 @@ jobs:
           fd = rd('fs/proc/fd.c')
           if fd.count('{') != fd.count('}'): err.append("fs/proc/fd.c brace tidak seimbang")
           if DPATH_FD_OLD in fd: err.append("fs/proc/fd.c masih pakai if (!dpath)")
+          if PROC_RL_NEW not in rd('fs/proc/base.c'):
+              err.append("fs/proc/base.c do_proc_readlink OPEN_REDIRECT masih memakai buflen pengguna")
           fdi = rd('fs/notify/fdinfo.c')
           if DPATH_FDINFO_OLD in fdi: err.append("fs/notify/fdinfo.c masih pakai if (!dpath)")
           sp = rd('fs/super.c')
@@ -1725,7 +1751,7 @@ jobs:
               if _t.count('{') != _t.count('}'): err.append(f"{_p} brace tidak seimbang")
           if err:
               sys.exit("susfs-fix GAGAL: " + "; ".join(err))
-          print("susfs-fix: OK, 8 file SUSFS diverifikasi")
+          print("susfs-fix: OK, 9 file SUSFS diverifikasi")
           FIX_SUSFS_414_PY
 
           # ---- Tulis glue parent-kernel xxKSU <-> SUSFS v2.4.0 ----
