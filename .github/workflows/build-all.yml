@@ -1670,6 +1670,40 @@ jobs:
               print("proc/base.c: do_proc_readlink OPEN_REDIRECT isi tmp sampai PAGE_SIZE lalu potong ke buflen")
               return s.replace(PROC_RL_OLD, PROC_RL_NEW, 1)
           rw('fs/proc/base.c', fix_proc_base)
+
+          # mm/memory.c __access_remote_vm(): cek SUS_MAP memakai vma dari find_vma() sebelum loop lalu vma
+          # halaman sebelumnya (diisi get_user_pages_remote). Baca /proc/<pid>/mem yang mulai di VMA biasa
+          # dan menyeberang ke VMA SUS di sebelahnya ikut menyalin halaman pertama VMA tersembunyi itu.
+          # Cari VMA yang memuat addr pada setiap iterasi.
+          ARV_OLD_INIT = (
+              "\tdown_read(&mm->mmap_sem);\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\tvma = find_vma(mm, addr);\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+          )
+          ARV_NEW_INIT = "\tdown_read(&mm->mmap_sem);\n"
+          ARV_OLD_LOOP = (
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\t\tif (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+              "\t\t\tbreak;\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+          )
+          ARV_NEW_LOOP = (
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\t\tvma = find_vma(mm, addr);\n"
+              "\t\tif (vma && vma->vm_start <= addr && vma->vm_file &&\n"
+              "\t\t    SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+              "\t\t\tbreak;\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+          )
+          def fix_memory(s):
+              if ARV_NEW_LOOP in s and ARV_OLD_INIT not in s:
+                  return None
+              need(s, ARV_OLD_INIT, 'mm/memory.c', '__access_remote_vm find_vma awal')
+              need(s, ARV_OLD_LOOP, 'mm/memory.c', '__access_remote_vm cek SUS_MAP')
+              print("memory.c: __access_remote_vm cek SUS_MAP pada VMA yang memuat addr di setiap iterasi")
+              return s.replace(ARV_OLD_INIT, ARV_NEW_INIT, 1).replace(ARV_OLD_LOOP, ARV_NEW_LOOP, 1)
+          rw('mm/memory.c', fix_memory)
           rw('fs/super.c', fix_super_ida)
           rw('fs/namespace.c', fix_namespace_ida)
           rw('security/selinux/avc.c', fix_avc_leak)
@@ -1731,6 +1765,9 @@ jobs:
           fd = rd('fs/proc/fd.c')
           if fd.count('{') != fd.count('}'): err.append("fs/proc/fd.c brace tidak seimbang")
           if DPATH_FD_OLD in fd: err.append("fs/proc/fd.c masih pakai if (!dpath)")
+          _mm = rd('mm/memory.c')
+          if ARV_NEW_LOOP not in _mm or ARV_OLD_INIT in _mm:
+              err.append("mm/memory.c __access_remote_vm masih memakai vma basi untuk cek SUS_MAP")
           if PROC_RL_NEW not in rd('fs/proc/base.c'):
               err.append("fs/proc/base.c do_proc_readlink OPEN_REDIRECT masih memakai buflen pengguna")
           fdi = rd('fs/notify/fdinfo.c')
@@ -1751,7 +1788,7 @@ jobs:
               if _t.count('{') != _t.count('}'): err.append(f"{_p} brace tidak seimbang")
           if err:
               sys.exit("susfs-fix GAGAL: " + "; ".join(err))
-          print("susfs-fix: OK, 9 file SUSFS diverifikasi")
+          print("susfs-fix: OK, 10 file SUSFS diverifikasi")
           FIX_SUSFS_414_PY
 
           # ---- Tulis glue parent-kernel xxKSU <-> SUSFS v2.4.0 ----
