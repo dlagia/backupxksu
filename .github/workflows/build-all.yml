@@ -1245,6 +1245,20 @@ jobs:
                       "\t\t\treturn len;\n"
                       "\t\t}\n"
                       "\t}\n",
+                      # Hulu 3bffd48aa sudah memakai readlink_copy() (byte count POSIX); tinggal target_ino.
+                      (
+                          "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                          "\t\tif (entry->reversed_lookup_only &&\n"
+                          "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                          "\t\t{\n"
+                          "\t\t\tint len;\n",
+                          "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                          "\t\tif (entry->reversed_lookup_only &&\n"
+                          "\t\t\tentry->target_ino == inode->i_ino &&\n"
+                          "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                          "\t\t{\n"
+                          "\t\t\tint len;\n",
+                      ),
                   ),
                   (
                       "open_redirect do_proc_readlink target_ino",
@@ -1289,12 +1303,17 @@ jobs:
                       "\t\t\tSUSFS_LOGI(\"spoof maps ino/dev/name",
                   ),
               ]
-              for lbl, old_h, new_h in hlist_fixes:
-                  if new_h not in s:
+              for lbl, old_h, new_h, *alts in hlist_fixes:
+                  for o, n in ((old_h, new_h), *alts):
+                      if n in s:
+                          break
+                      if s.count(o) == 1:
+                          s = s.replace(o, n, 1)
+                          print(f"susfs.c: {lbl} diperbaiki")
+                          changed = True
+                          break
+                  else:
                       need(s, old_h, 'fs/susfs.c', lbl)
-                      s = s.replace(old_h, new_h, 1)
-                      print(f"susfs.c: {lbl} diperbaiki")
-                      changed = True
               return s if changed else None
 
           def fix_avc_leak(s):
@@ -1459,12 +1478,26 @@ jobs:
                   "\t\t\t\t\tputname(fake_filename);\n"
                   "\t\t\t\t\treturn new_file;\n"
                   "\t\t\t\t}\n"
+                  "\t\t\t\tnew_file->f_flags = op->open_flag;\n"
                   "\t\t\t\tfile = new_file;\n"
                   "\t\t\t\trestore_nameidata();\n"
                   "\t\t\t\tset_nameidata(nd, old_dfd, fake_filename);\n"
                   "\t\t\t\tnew_s = path_init(nd, flags);\n"
               )
-              if po_new not in s:
+              # Hulu 3bffd48aa sudah memasang perbaikan setara (!error => FILE_OPENED, fput aman)
+              po_upstream = (
+                  "\t\t\t\tnew_file = get_empty_filp();\n"
+                  "\t\t\t\tif (IS_ERR(new_file)) {\n"
+                  "\t\t\t\t\tfput(file);\n"
+                  "\t\t\t\t\tputname(fake_filename);\n"
+                  "\t\t\t\t\treturn new_file;\n"
+                  "\t\t\t\t}\n"
+                  "\t\t\t\tnew_file->f_flags = op->open_flag;\n"
+                  "\t\t\t\tfput(file);\n"
+                  "\t\t\t\tfile = new_file;\n"
+                  "\t\t\t\topened = 0;\n"
+              )
+              if po_new not in s and po_upstream not in s:
                   need(s, po_old, 'fs/namei.c', 'path_openat OPEN_REDIRECT fresh struct file')
                   s = s.replace(po_old, po_new, 1)
                   print("namei.c: path_openat OPEN_REDIRECT melepas file lama & alokasi struct file baru")
@@ -1591,6 +1624,8 @@ jobs:
               err.append("fs/namei.c lookup_fast belum memakai READ_ONCE(dentry->d_inode)")
           if "new_file = get_empty_filp();" not in nm:
               err.append("fs/namei.c path_openat OPEN_REDIRECT belum melepas file lama")
+          if "new_file->f_flags = op->open_flag;" not in nm:
+              err.append("fs/namei.c path_openat OPEN_REDIRECT belum menyalin f_flags ke struct file baru")
           if nm.count("if (res != -ENOENT)") < 2:
               err.append("fs/namei.c readlink OPEN_REDIRECT belum mengembalikan byte count")
           rd_c = rd('fs/readdir.c')
@@ -2584,6 +2619,7 @@ jobs:
           N_CLEAR="$(printf '%s\n' "$NM_CLEAR" | grep -c 'nm_detach_rule_locked(\|__nomount_delete_child_locked(\|nm_delete_child_locked(\|->children, NULL)' || true)"
           test "$N_CLEAR" -ge 1 || { echo "ERROR: clear_state tidak melepas rule dari children"; exit 1; }
           echo "OK: clear_state melepas rule dari children"
+
 
           # Penjaga sentinel -2L, evict inode virtual generik, dan encode_fh FS 4.14
           python3 - <<'NM_GUARDS_PY'
