@@ -46,6 +46,32 @@ const INSTALL_MODULE_SCRIPT: &str = concatcp!(
 /// - Must start with a letter (a-zA-Z)
 /// - Followed by one or more alphanumeric, dot, underscore, or hyphen characters
 /// - Minimum length: 2 characters
+/// Copy `src` over `dst` without ever leaving a truncated or zero-filled
+/// `dst` behind: write a sibling temp file, fsync it, then rename it into
+/// place. A plain copy truncates the live module.prop first, so a crash or
+/// forced reboot right after installing can leave a file that keeps its size
+/// but lost its contents (tiann/KernelSU#3994).
+fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let file_name = dst
+        .file_name()
+        .with_context(|| format!("{} has no file name", dst.display()))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(".tmp");
+    let tmp = dst.with_file_name(tmp_name);
+    copy(src, &tmp)
+        .with_context(|| format!("Failed to copy {} -> {}", src.display(), tmp.display()))?;
+    File::open(&tmp)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("Failed to sync {}", tmp.display()))?;
+    rename(&tmp, dst)
+        .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), dst.display()))?;
+    if let Some(parent) = dst.parent() {
+        File::open(parent).and_then(|f| f.sync_all()).ok();
+    }
+    Ok(())
+}
+
 pub fn validate_module_id(module_id: &str) -> Result<()> {
     let re = Regex::new(r"^[a-zA-Z][a-zA-Z0-9._-]+$")?;
     if re.is_match(module_id) {
@@ -833,9 +859,9 @@ fn install_module_to_system(zip: &str) -> Result<String> {
     // A metamodule doing its own hot install may have moved the marker into the live dir
     std::fs::remove_file(module_dir.join(defs::HOT_INSTALL_MARKER)).ok();
     ensure_dir_exists(&module_dir)?;
-    copy(
-        updated_dir.join("module.prop"),
-        module_dir.join("module.prop"),
+    copy_atomic(
+        &updated_dir.join("module.prop"),
+        &module_dir.join("module.prop"),
     )?;
     ensure_file_exists(module_dir.join(UPDATE_FILE_NAME))?;
 

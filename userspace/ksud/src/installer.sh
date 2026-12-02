@@ -461,7 +461,9 @@ install_module() {
     mktouch $NVBASE/modules/$MODID/update
     rm -rf $NVBASE/modules/$MODID/remove 2>/dev/null
     rm -rf $NVBASE/modules/$MODID/disable 2>/dev/null
-    cp -af $MODPATH/module.prop $NVBASE/modules/$MODID/module.prop
+    # Replace module.prop atomically, a crash mid-copy must not leave it empty
+    cp -af "$MODPATH/module.prop" "$NVBASE/modules/$MODID/.module.prop.tmp" &&
+      mv -f "$NVBASE/modules/$MODID/.module.prop.tmp" "$NVBASE/modules/$MODID/module.prop"
 
     # Tell ksud to apply the module right away
     if [ "$MODULE_HOT_INSTALL_REQUEST" = "true" ]; then
