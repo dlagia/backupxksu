@@ -133,6 +133,15 @@ fn run_from_args(args: &[String]) -> Result<()> {
         }
     };
 
+    // prop-rs-android rewrites /data/property/persistent_properties through a
+    // temp file created without an explicit mode. Module scripts run with
+    // umask 0, so the file would become 0666 and init would then skip it as
+    // insecure, dropping every persist.* prop on boot (tiann/KernelSU#4045).
+    // Keep anything created here owner-only.
+    if cli.persistent {
+        crate::utils::umask(0o077);
+    }
+
     sys_prop::init().context("Failed to initialize system property API")?;
 
     let rp = ResetProp {
