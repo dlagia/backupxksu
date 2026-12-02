@@ -4,7 +4,7 @@ Repositori mandiri terpadu untuk membangun **Kernel Xiaomi Rosemary** (Redmi Not
 
 ## Fitur Utama
 
-- **xxKSU murni** (cabang `final`, berbasis `backslashxx/KernelSU` `9a02a5c1e` dan tersinkronisasi dengan `tiann/KernelSU:main` `6e2a78db1` termasuk `#4000`, `#4030`, `#4032` & `#4040`): mode `CONFIG_KSU_TAMPER_SYSCALL_TABLE=y` + `CONFIG_KSU_LSM_SECURITY_HOOKS=y`, tanpa hook manual dan tanpa BakaSU.
+- **xxKSU murni** (cabang `final`, berbasis `backslashxx/KernelSU` `9a02a5c1e` dan tersinkronisasi dengan `tiann/KernelSU:main` `091ed0a7d` termasuk `#4000`, `#4030`, `#4032` & `#4040`): mode `CONFIG_KSU_TAMPER_SYSCALL_TABLE=y` + `CONFIG_KSU_LSM_SECURITY_HOOKS=y`, tanpa hook manual dan tanpa BakaSU.
 - **SUSFS v2.4.0 ala Najip**: patch kernel 4.14 `JackA1ltman/NonGKI_Kernel_Build_2nd` + glue parent-kernel + 6 hook lifecycle `0002-susfs-lifecycle-calls.patch` + perbaikan `TIF_PROC_UMOUNTED` untuk setup NoMount.
 - **Penyaringan tipe SELinux native**: menandai tipe baru dari `add_type()` lewat `type_datum.ksu_hidden` dan menyaringnya langsung di `security/selinux/ss/services.c:string_to_context_struct()` — bebas deteksi timing A-B Duck Detector (`/sys/fs/selinux/context` & `/proc/self/attr/current`) dan melewati race boot `ksu_vfs_read_hook`.
 - **NoMount (`CONFIG_NOMOUNT=y`)**: driver PR #131 (`lookup_one_len_unlocked`) + backport PR #133 (panic shutdown whiteout `/storage/emulated/0`) & `e8af5331e` + CLI statis `nm`.
@@ -30,4 +30,4 @@ Panduan lengkap operasional mandiri (tanpa bantuan AI): baca **[PANDUAN.md](PAND
 - **[Najip](https://github.com/Najip/KernelSU_SUSFS_Samsung_SM-A325X)** — arsitektur glue parent-kernel SUSFS di atas xxKSU & `0002-susfs-lifecycle-calls.patch` (GPL-2.0).
 - **JackA1ltman**, **simonpunk (SUSFS)**, **maxsteeel (NoMount)**, **kdrag0n (proton-clang)**, **vlxlxlv (AnyKernel3)**.
 
-Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE)); modul kernel `kernel/` mengikuti lisensi hulu **GPL-2.0** yang kompatibel dengan kernel Linux.
+Lisensi: **GPL-3.0** (lihat [LICENSE](LICENSE)); modul kernel `kernel/` dan header `uapi/` mengikuti lisensi hulu **GPL-2.0-only** yang kompatibel dengan kernel Linux; header `uapi/` juga membawa [Linux-syscall-note](https://spdx.org/licenses/Linux-syscall-note.html) sehingga boleh di-include program userspace.
