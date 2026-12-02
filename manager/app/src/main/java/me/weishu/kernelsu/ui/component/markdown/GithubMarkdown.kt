@@ -8,6 +8,7 @@ import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -272,6 +273,15 @@ fun GithubMarkdown(
 
                         override fun onPageCommitVisible(view: WebView?, url: String?) {
                             onLoadingChange(false)
+                        }
+
+                        // Keep the Manager alive if the renderer crashes or is reclaimed;
+                        // the dead WebView must not be used again.
+                        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                            (view.parent as? android.view.ViewGroup)?.removeView(view)
+                            view.destroy()
+                            onLoadingChange(false)
+                            return true
                         }
 
                         override fun shouldInterceptRequest(

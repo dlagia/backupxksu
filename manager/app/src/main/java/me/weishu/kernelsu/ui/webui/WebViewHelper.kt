@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -161,6 +162,18 @@ internal suspend fun prepareWebView(
                     if (webUIState.isInsetsEnabled) webUIState.webView?.evaluateJavascript(webUIState.currentInsets.js, null)
                     view?.evaluateJavascript(loadDownloadJs(activity), null)
                     super.doUpdateVisitedHistory(view, url, isReload)
+                }
+
+                // Without this the system kills the whole Manager process when the
+                // renderer crashes or is reclaimed under memory pressure.
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    if (webUIState.webView === view) webUIState.webView = null
+                    (view.parent as? android.view.ViewGroup)?.removeView(view)
+                    view.destroy()
+                    webUIState.uiEvent = WebUIEvent.Error(
+                        if (detail.didCrash()) "WebUI renderer crashed" else "WebUI renderer was killed by the system"
+                    )
+                    return true
                 }
             }
 
