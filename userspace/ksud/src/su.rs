@@ -115,16 +115,16 @@ pub fn root_shell() -> Result<()> {
     // leak into the target shell, including when fd wrapping is disabled.
     ksucalls::claim_inherited_driver_fd().context("claim inherited KernelSU driver fd")?;
 
-    // Replace -cn with -Z, -mm with -M before parsing so first_non_option handles them consistently
-    let env_args: Vec<String> = env::args()
-        .map(|e| {
-            if e == "-mm" {
-                "-M".to_string()
-            } else if e == "-cn" {
-                "-Z".to_string()
-            } else {
-                e
-            }
+    // Replace -cn with -Z, -mm with -M before parsing so first_non_option handles them consistently.
+    // The command part (after -c or the user/executable positional) keeps the original spelling,
+    // so `su -c grep -cn x` still runs `grep -cn x`.
+    let raw_args: Vec<String> = env::args().collect();
+    let env_args: Vec<String> = raw_args
+        .iter()
+        .map(|e| match e.as_str() {
+            "-mm" => "-M".to_string(),
+            "-cn" => "-Z".to_string(),
+            _ => e.clone(),
         })
         .collect();
     let program = env_args
@@ -155,12 +155,12 @@ pub fn root_shell() -> Result<()> {
     let args = match first_non_option.cmp(&first_option_c) {
         Ordering::Equal => env_args,
         Ordering::Less => {
-            executable = Some(env_args[first_non_option + 1].clone());
-            exec_args = Some(env_args[first_non_option + 2..].to_vec());
+            executable = Some(raw_args[first_non_option + 1].clone());
+            exec_args = Some(raw_args[first_non_option + 2..].to_vec());
             env_args[..=first_non_option].to_vec()
         }
         Ordering::Greater => {
-            let rest = env_args[first_option_c + 1..].to_vec();
+            let rest = raw_args[first_option_c + 1..].to_vec();
             let mut new_args = env_args[..first_option_c].to_vec();
             new_args.push("-c".to_string());
             if !rest.is_empty() {
