@@ -96,7 +96,8 @@ pub fn save_binary_config(features: &HashMap<u32, u64>) -> Result<()> {
 
     let path = Path::new(FEATURE_CONFIG_PATH);
     let tmp_path = path.with_extension("tmp");
-    let mut file = File::create(&tmp_path).with_context(|| "Failed to create temp feature config")?;
+    let mut file =
+        File::create(&tmp_path).with_context(|| "Failed to create temp feature config")?;
 
     file.write_all(&FEATURE_MAGIC.to_le_bytes())
         .with_context(|| "Failed to write magic")?;

@@ -248,12 +248,8 @@ pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Resul
     if let Some(libadbroot) = libadbroot {
         ensure_dir_exists(defs::LIBRARY_DIR)?;
         let tmp_path = format!("{}.tmp", defs::LIBADBROOT_PATH);
-        std::fs::copy(&libadbroot, &tmp_path).with_context(|| {
-            format!(
-                "Failed to copy {} -> {tmp_path}",
-                libadbroot.display()
-            )
-        })?;
+        std::fs::copy(&libadbroot, &tmp_path)
+            .with_context(|| format!("Failed to copy {} -> {tmp_path}", libadbroot.display()))?;
         std::fs::rename(&tmp_path, defs::LIBADBROOT_PATH).with_context(|| {
             let _ = std::fs::remove_file(&tmp_path);
             format!("Failed to install {}", defs::LIBADBROOT_PATH)

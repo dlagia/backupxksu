@@ -127,7 +127,10 @@ pub fn root_shell() -> Result<()> {
             }
         })
         .collect();
-    let program = env_args.first().cloned().unwrap_or_else(|| "su".to_string());
+    let program = env_args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "su".to_string());
     let mut executable: Option<String> = None;
     let mut exec_args: Option<Vec<String>> = None;
     let first_option_c = env_args

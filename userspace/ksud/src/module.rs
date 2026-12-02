@@ -41,11 +41,6 @@ const INSTALL_MODULE_SCRIPT: &str = concatcp!(
     "\n"
 );
 
-/// Validate module_id format and security
-/// Module ID must match: ^[a-zA-Z][a-zA-Z0-9._-]+$
-/// - Must start with a letter (a-zA-Z)
-/// - Followed by one or more alphanumeric, dot, underscore, or hyphen characters
-/// - Minimum length: 2 characters
 /// Copy `src` over `dst` without ever leaving a truncated or zero-filled
 /// `dst` behind: write a sibling temp file, fsync it, then rename it into
 /// place. A plain copy truncates the live module.prop first, so a crash or
@@ -72,6 +67,11 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validate module_id format and security
+/// Module ID must match: ^[a-zA-Z][a-zA-Z0-9._-]+$
+/// - Must start with a letter (a-zA-Z)
+/// - Followed by one or more alphanumeric, dot, underscore, or hyphen characters
+/// - Minimum length: 2 characters
 pub fn validate_module_id(module_id: &str) -> Result<()> {
     let re = Regex::new(r"^[a-zA-Z][a-zA-Z0-9._-]+$")?;
     if re.is_match(module_id) {
@@ -1067,9 +1067,10 @@ fn resolve_module_icon_path(
         }
         let candidate = module_path.join(path);
         if candidate.exists() && candidate.is_file() {
-            if let (Ok(canon_mod), Ok(canon_cand)) =
-                (std::fs::canonicalize(module_path), std::fs::canonicalize(&candidate))
-            {
+            if let (Ok(canon_mod), Ok(canon_cand)) = (
+                std::fs::canonicalize(module_path),
+                std::fs::canonicalize(&candidate),
+            ) {
                 if canon_cand.starts_with(&canon_mod) {
                     if let Some(s) = canon_cand.to_str() {
                         module_prop_map.insert(key.to_owned(), s.to_string());

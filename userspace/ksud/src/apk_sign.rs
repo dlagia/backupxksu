@@ -91,8 +91,8 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
         let remaining = pair_len
             .checked_sub(u64::from(offset))
             .ok_or_else(|| anyhow::anyhow!("Signing block pair overflow"))?;
-        let skip = i64::try_from(remaining)
-            .map_err(|_| anyhow::anyhow!("Signing block skip overflow"))?;
+        let skip =
+            i64::try_from(remaining).map_err(|_| anyhow::anyhow!("Signing block skip overflow"))?;
         f.seek(SeekFrom::Current(skip))?;
     }
 
@@ -132,7 +132,10 @@ fn calc_cert_sha256(
         .ok_or_else(|| anyhow::anyhow!("APK signature offset overflow"))?;
 
     let cert_len = u32::from_le_bytes(*size4);
-    ensure!(cert_len <= MAX_CERT_LEN, "Certificate too large: {cert_len}");
+    ensure!(
+        cert_len <= MAX_CERT_LEN,
+        "Certificate too large: {cert_len}"
+    );
     let mut cert: Vec<u8> = vec![0; cert_len as usize];
     f.read_exact(&mut cert)?;
     *offset = offset
