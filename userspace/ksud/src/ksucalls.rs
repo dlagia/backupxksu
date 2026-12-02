@@ -166,7 +166,9 @@ fn ksuctl<T>(request: u32, arg: *mut T) -> Result<i32> {
 
 // API implementations
 pub fn get_info() -> ksu_uapi::ksu_get_info_cmd {
-    let mut cache = INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = INFO_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(cached) = *cache {
         return cached;
     }

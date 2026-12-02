@@ -251,9 +251,13 @@ impl SigchldBlock {
             if remaining.is_zero() {
                 return Ok(false);
             }
+            // subsec_nanos() < 1e9 fits c_long everywhere; From<u32> is missing
+            // where c_long is i32 (32-bit targets), so keep the cast.
+            #[allow(clippy::cast_lossless)]
+            let nsec = remaining.subsec_nanos() as libc::c_long;
             let timeout = libc::timespec {
                 tv_sec: remaining.as_secs() as libc::time_t,
-                tv_nsec: remaining.subsec_nanos() as libc::c_long,
+                tv_nsec: nsec,
             };
             // SIGCHLD stays blocked between waitpid and sigtimedwait to avoid lost wakeups.
             if unsafe {
