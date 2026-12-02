@@ -38,7 +38,7 @@ grep_prop() {
 }
 
 grep_get_prop() {
-  local result=$(grep_prop $@)
+  local result=$(grep_prop "$@")
   if [ -z "$result" ]; then
     # Fallback to getprop
     getprop "$1"
@@ -296,32 +296,32 @@ check_managed_features() {
 }
 
 set_perm() {
-  chown $2:$3 $1 || return 1
-  chmod $4 $1 || return 1
-  local CON=$5
-  [ -z $CON ] && CON=u:object_r:system_file:s0
-  chcon $CON $1 || return 1
+  chown "$2:$3" "$1" || return 1
+  chmod "$4" "$1" || return 1
+  local CON="$5"
+  [ -z "$CON" ] && CON=u:object_r:system_file:s0
+  chcon "$CON" "$1" || return 1
 }
 
 set_perm_recursive() {
-  find $1 -type d 2>/dev/null | while read dir; do
-    set_perm $dir $2 $3 $4 $6
+  find "$1" -type d -print0 2>/dev/null | while IFS= read -r -d '' dir; do
+    set_perm "$dir" "$2" "$3" "$4" "$6"
   done
-  find $1 -type f -o -type l 2>/dev/null | while read file; do
-    set_perm $file $2 $3 $5 $6
+  find "$1" \( -type f -o -type l \) -print0 2>/dev/null | while IFS= read -r -d '' file; do
+    set_perm "$file" "$2" "$3" "$5" "$6"
   done
 }
 
 mktouch() {
-  mkdir -p ${1%/*} 2>/dev/null
-  [ -z $2 ] && touch $1 || echo $2 > $1
-  chmod 644 $1
+  mkdir -p "${1%/*}" 2>/dev/null
+  if [ -z "$2" ]; then touch "$1"; else echo "$2" > "$1"; fi
+  chmod 644 "$1"
 }
 
 mark_remove() {
-  mkdir -p ${1%/*} 2>/dev/null
-  mknod $1 c 0 0
-  chmod 644 $1
+  mkdir -p "${1%/*}" 2>/dev/null
+  mknod "$1" c 0 0
+  chmod 644 "$1"
 }
 
 mark_replace() {
