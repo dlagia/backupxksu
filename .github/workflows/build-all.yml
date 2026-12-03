@@ -2766,6 +2766,12 @@ jobs:
           #     tetapi hanya dput(old) saat cmpxchg sukses -> satu ref vfsmount bocor per
           #     rebind. Yang diganti hanya dentry (mnt tetap), jadi cukup dget/dput.
           #     Dilewati otomatis bila hulu sudah memperbaikinya.
+          #   - nm_can_read_direct() (5da751041): tmpfs ikut jalur baca langsung, yaitu
+          #     generic_file_read_iter() di mapping shmem bersama. shmem_aops 4.14 tanpa
+          #     .readpage: hole -> panggil readpage NULL (Oops), halaman ter-swap ke zram
+          #     -> loop -EEXIST di find_page. tmpfs hanya lewat jalur langsung bila
+          #     mappingnya punya .readpage (tmpfs berbasis ramfs); selain itu dentry_open
+          #     -> shmem_file_read_iter. Dilewati otomatis bila hulu berubah.
           python3 - <<'NM_BACKPORT_PY'
           import sys
 
@@ -2804,6 +2810,20 @@ jobs:
                   print("Ditambal: nm_refresh_binding() dget/dput (ref vfsmount tidak bocor)")
               else:
                   sys.exit("ERROR: bentuk nm_refresh_binding() berubah - audit ulang")
+
+          tm_lama = "|| m == TMPFS_MAGIC"
+          tm_baru = "|| (m == TMPFS_MAGIC && r_inode->i_mapping->a_ops->readpage)"
+          if tm_baru in hdr:
+              print("OK: tmpfs di jalur langsung sudah dijaga .readpage")
+          elif tm_lama not in hdr:
+              print("OK: tmpfs tidak lewat jalur baca langsung")
+          elif hdr.count(tm_lama) == 1 and hdr.find(tm_lama) > hdr.find("static bool nm_can_read_direct(") > 0:
+              hdr = hdr.replace(tm_lama, tm_baru)
+              with open("fs/nomount/nomount.h", "w") as f:
+                  f.write(hdr)
+              print("Ditambal: tmpfs jalur langsung hanya bila mapping punya .readpage (shmem 4.14 tidak)")
+          else:
+              sys.exit("ERROR: bentuk nm_can_read_direct() berubah - audit ulang")
           NM_BACKPORT_PY
 
           # Penjaga sentinel -2L, evict inode virtual generik, dan encode_fh FS 4.14
