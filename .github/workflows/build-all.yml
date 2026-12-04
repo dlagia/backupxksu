@@ -2718,7 +2718,7 @@ jobs:
           if [ "$N_GET_PATH" = "1" ]; then
             echo "OK: bentuk lama (get_path tepat 1)"
           else
-            N_RESOLVE="$(grep -cE "^static (bool|int) nm_resolve_rule(_from_leaf|_default)?\(" "$NM" || true)"
+            N_RESOLVE="$(grep -cE "^static (bool|int) nm_resolve_rule(_from_leaf|_from_node|_default)?\(" "$NM" || true)"
             N_RINT="$(grep -cE "^static int nm_resolve_rule(_from_leaf|_default)?\(" "$NM" || true)"
             N_INTOK=1
             if [ "$N_RINT" != "0" ]; then
@@ -2731,10 +2731,11 @@ jobs:
                 N_INTOK=0
               fi
             fi
-            N_INC="$(grep -c "atomic_inc(&out->this_dir->refs)" "$NM" || true)"
+            # nm_node (588906ee0): dir & file disatukan, ref resolver = out->node
+            N_INC="$(grep -cE "atomic_inc\(&out->(this_dir|node)->refs\)" "$NM" || true)"
             N_PGET="$(grep -c "path_get(&out->r_path)" "$NM" || true)"
             N_MAT="$(grep -c "^static struct dentry \*nm_materialize_rule(" "$NM" || true)"
-            N_DPUT="$(grep -c "nm_dir_put(rule_info->this_dir)" "$NM" || true)"
+            N_DPUT="$(grep -cE "nm_(dir_put\(rule_info->this_dir|node_put\(rule_info->node)\)" "$NM" || true)"
             N_PPUT="$(grep -c "path_put(&rule_info->r_path)" "$NM" || true)"
             N_LINC="$(grep -cF "atomic_inc(&out->leaf->refs)" "$NM" || true)"
             N_LPUT="$(grep -cF "nm_leaf_put(rule_info->leaf)" "$NM" || true)"
@@ -2754,7 +2755,7 @@ jobs:
 
           # Penjaga nm_clear_state / __nomount_clear_all
           NM_CLEAR="$(awk '/^static void (__nomount_clear_all|nm_clear_state)\(/{f=1} f{print} f&&/^}/{exit}' "$NM")"
-          N_CLEAR="$(printf '%s\n' "$NM_CLEAR" | grep -c 'nm_detach_rule_locked(\|__nomount_delete_child_locked(\|nm_delete_child_locked(\|->children, NULL)' || true)"
+          N_CLEAR="$(printf '%s\n' "$NM_CLEAR" | grep -c 'nm_detach_rule_locked(\|__nomount_delete_child_locked(\|nm_delete_child_locked(\|->children, NULL)\|nm_publish_child_view_locked(node, NULL)' || true)"
           test "$N_CLEAR" -ge 1 || { echo "ERROR: clear_state tidak melepas rule dari children"; exit 1; }
           echo "OK: clear_state melepas rule dari children"
 
