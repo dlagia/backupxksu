@@ -2773,6 +2773,11 @@ jobs:
           #     -> loop -EEXIST di find_page. tmpfs hanya lewat jalur langsung bila
           #     mappingnya punya .readpage (tmpfs berbasis ramfs); selain itu dentry_open
           #     -> shmem_file_read_iter. Dilewati otomatis bila hulu berubah.
+          #   - nm_add_rule_locked() (588906ee0): node anchor yang baru diberi rule lalu
+          #     gagal di nm_generate_virtual_topology() bisa sudah ter-inject ke parent
+          #     virtual sementara yang kemudian di-retire; node->parent basi itu tidak
+          #     dilepas, sehingga saat dipasang ulang ref parent lama bocor. Lepas di jalur
+          #     gagal. Dilewati otomatis bila hulu sudah menanganinya.
           python3 - <<'NM_BACKPORT_PY'
           import sys
 
@@ -2825,6 +2830,31 @@ jobs:
               print("Ditambal: tmpfs jalur langsung hanya bila mapping punya .readpage (shmem 4.14 tidak)")
           else:
               sys.exit("ERROR: bentuk nm_can_read_direct() berubah - audit ulang")
+
+          sp_lama = ("            } else {\n"
+                     "                RCU_INIT_POINTER(node->rules, NULL);\n"
+                     "                nm_retire_array_locked(array);\n"
+                     "            }\n")
+          sp_baru = ("            } else {\n"
+                     "                struct nm_node *stale = node->parent;\n"
+                     "                RCU_INIT_POINTER(node->rules, NULL);\n"
+                     "                nm_retire_array_locked(array);\n"
+                     "                if (stale && !IS_ERR(nm_delete_child_locked(node, false))) {\n"
+                     "                    WRITE_ONCE(node->parent, NULL);\n"
+                     "                    nm_node_put(stale);\n"
+                     "                }\n"
+                     "            }\n")
+          if "if (attach_parent) {" not in src:
+              print("OK: nm_add_rule_locked() tanpa jalur attach_parent")
+          elif sp_baru in src:
+              print("OK: parent basi node anchor sudah dilepas")
+          elif src.count(sp_lama) == 1 and src.find(sp_lama) > src.find("if (attach_parent) {") > 0:
+              src = src.replace(sp_lama, sp_baru)
+              with open("fs/nomount/nomount.c", "w") as f:
+                  f.write(src)
+              print("Ditambal: jalur gagal attach_parent melepas node->parent basi (ref tidak bocor)")
+          else:
+              sys.exit("ERROR: bentuk jalur gagal attach_parent berubah - audit ulang")
           NM_BACKPORT_PY
 
           # Penjaga sentinel -2L, evict inode virtual generik, dan encode_fh FS 4.14
