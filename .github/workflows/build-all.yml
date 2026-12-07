@@ -2778,6 +2778,15 @@ jobs:
           #     virtual sementara yang kemudian di-retire; node->parent basi itu tidak
           #     dilepas, sehingga saat dipasang ulang ref parent lama bocor. Lepas di jalur
           #     gagal. Dilewati otomatis bila hulu sudah menanganinya.
+          #   - nm_emit_virtual_children() (e9441a1): cur_frag anak sesudah anak pertama
+          #     diambil dari next_frag yang di-nol tiap putaran, jadi posisi getdents
+          #     yang disimpan saat buffer penuh kehilangan frag (entri lompat/ganda bila
+          #     rule berubah di antara dua getdents). d_type kini dari rule->d_type,
+          #     sedangkan rule parent virtual tidak punya d_type -> DT_UNKNOWN (dulu
+          #     DT_DIR). Keduanya dikembalikan ke perilaku lama.
+          #   - needs_proxy_count (19448cf) bertipe u8: >255 anak whiteout/dir dalam
+          #     satu direktori membungkus ke 0 lalu jalur cepat melewati proxy (berkas
+          #     yang di-whiteout muncul lagi). Disamakan dengan readdir_count (int).
           python3 - <<'NM_BACKPORT_PY'
           import sys
 
@@ -2855,6 +2864,36 @@ jobs:
               print("Ditambal: jalur gagal attach_parent melepas node->parent basi (ref tidak bocor)")
           else:
               sys.exit("ERROR: bentuk jalur gagal attach_parent berubah - audit ulang")
+
+          fr_lama = "cur_frag = (id == index) ? nm_child_frag(nm_entries(array)[id].hash) : next_frag;"
+          fr_baru = "cur_frag = nm_child_frag(nm_entries(array)[id].hash);"
+          dt_lama = "d_type = rule->d_type;"
+          dt_baru = "d_type = rule->d_type ? rule->d_type : DT_DIR;"
+          for lama, baru, apa in ((fr_lama, fr_baru, "cur_frag tiap anak dari hash-nya"),
+                                  (dt_lama, dt_baru, "d_type parent virtual DT_DIR")):
+              if baru in src:
+                  print("OK: " + apa + " sudah di hulu")
+              elif lama not in src:
+                  print("OK: bentuk lama " + apa + " tidak ada di hulu")
+              elif src.count(lama) == 1 and src.find(lama) > src.find("nm_emit_virtual_children(") > 0:
+                  src = src.replace(lama, baru)
+                  with open("fs/nomount/nomount.c", "w") as f:
+                      f.write(src)
+                  print("Ditambal: " + apa)
+              else:
+                  sys.exit("ERROR: bentuk nm_emit_virtual_children() berubah - audit ulang")
+
+          np_lama = "    u8 needs_proxy_count;\n"
+          np_baru = "    int needs_proxy_count;\n"
+          if np_lama in hdr:
+              if hdr.count(np_lama) != 1:
+                  sys.exit("ERROR: needs_proxy_count ganda di nomount.h - audit ulang")
+              hdr = hdr.replace(np_lama, np_baru)
+              with open("fs/nomount/nomount.h", "w") as f:
+                  f.write(hdr)
+              print("Ditambal: needs_proxy_count int (tidak membungkus di 256 anak)")
+          else:
+              print("OK: needs_proxy_count bukan u8")
           NM_BACKPORT_PY
 
           # Penjaga sentinel -2L, evict inode virtual generik, dan encode_fh FS 4.14
