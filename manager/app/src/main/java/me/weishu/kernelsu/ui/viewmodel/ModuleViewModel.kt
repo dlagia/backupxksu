@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -235,8 +236,11 @@ class ModuleViewModel(
         ).thenBy(Collator.getInstance(Locale.getDefault()), Module::id)
     }
 
-    private suspend fun loadModuleList(resort: Boolean): Boolean {
-        val parsedModules = withContext(Dispatchers.IO) { repo.getModules() }.getOrElse {
+    private suspend fun loadModuleList(resort: Boolean = true): Boolean {
+        val parsedModules = withContext(Dispatchers.IO) {
+            repo.getModules()
+        }.getOrElse {
+            if (it is CancellationException) throw it
             Log.e(TAG, "fetchModuleList: ", it)
             return false
         }
@@ -268,6 +272,7 @@ class ModuleViewModel(
 
                 Log.i(TAG, "load cost: ${SystemClock.elapsedRealtime() - start}, modules: ${_uiState.value.modules}")
             } finally {
+                // A cancelled fetch must not clear the replacement fetch's loading state.
                 if (isActive) _uiState.update { it.copy(isRefreshing = false) }
             }
         }

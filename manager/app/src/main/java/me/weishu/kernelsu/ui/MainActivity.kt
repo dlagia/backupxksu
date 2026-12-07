@@ -332,33 +332,29 @@ fun MainScreen(
     }.collectAsStateWithLifecycle(0)
 
     LifecycleResumeEffect(isFullFeatured, moduleViewModel) {
-        val state = moduleViewModel.uiState.value
-        if (isFullFeatured && !state.hasLoaded && !state.isRefreshing) {
-            moduleViewModel.initializePreferences()
-            moduleViewModel.fetchModuleList()
+        if (isFullFeatured) {
+            val state = moduleViewModel.uiState.value
+            if (!state.hasLoaded && !state.isRefreshing) {
+                moduleViewModel.initializePreferences()
+                moduleViewModel.fetchModuleList()
+            }
         }
-        onPauseOrDispose { }
+        onPauseOrDispose {}
     }
 
     LaunchedEffect(isFullFeatured, moduleViewModel) {
         if (isFullFeatured) {
-            val loaded = moduleViewModel.uiState.first { it.hasLoaded }
-            moduleViewModel.syncModuleUpdateInfo(loaded.modules)
+            val state = moduleViewModel.uiState.first { it.hasLoaded }
+            moduleViewModel.syncModuleUpdateInfo(state.modules)
         }
     }
 
-    LaunchedEffect(isFullFeatured) {
-        if (!isFullFeatured) {
-            return@LaunchedEffect
-        }
-
-        val superUserState = superUserViewModel.uiState.value
-        if (!superUserState.hasLoaded) {
-            superUserViewModel.initializePreferences()
-            if (superUserState.isRefreshing) {
-                superUserViewModel.uiState.first { it.hasLoaded }
-            } else {
-                superUserViewModel.loadAppList().join()
+    LaunchedEffect(isFullFeatured, superUserViewModel) {
+        if (isFullFeatured) {
+            val state = superUserViewModel.uiState.value
+            if (!state.hasLoaded && !state.isRefreshing) {
+                superUserViewModel.initializePreferences()
+                superUserViewModel.loadAppList()
             }
         }
     }

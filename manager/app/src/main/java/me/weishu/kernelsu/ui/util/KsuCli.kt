@@ -153,12 +153,12 @@ fun listModules(requireSuccess: Boolean = false): String {
 
     val result = shell.newJob()
         .add("${getKsuDaemonPath()} module list").to(ArrayList(), null).exec()
-    val output = result.out.joinToString("\n")
     if (requireSuccess) {
-        check(result.isSuccess) { "module list failed: code=${result.code}" }
-        return output
+        check(result.isSuccess) { "ksud module list failed with code ${result.code}" }
     }
-    return output.ifBlank { "[]" }
+    val output = result.out.joinToString("\n")
+    // Strict callers must parse the real output, including blank or malformed JSON.
+    return if (requireSuccess) output else output.ifBlank { "[]" }
 }
 
 fun getModuleCount(): Int {
