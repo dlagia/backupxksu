@@ -1,9 +1,12 @@
 package me.weishu.kernelsu.ui.theme
 
 import android.app.Activity
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.expressiveLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -55,8 +58,12 @@ internal fun rememberMiuixThemeController(appSettings: AppSettings, darkTheme: B
     val context = LocalContext.current
     val seed = when {
         appSettings.keyColor != 0 -> Color(appSettings.keyColor)
-        appSettings.colorMode.isMonet ->
-            (if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)).primary
+        appSettings.colorMode.isMonet -> when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            else ->
+                if (darkTheme) darkColorScheme() else expressiveLightColorScheme()
+        }.primary
         else -> null
     }
     return remember(appSettings, darkTheme, seed) {
