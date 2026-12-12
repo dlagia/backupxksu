@@ -2787,6 +2787,10 @@ jobs:
           #   - needs_proxy_count (19448cf) bertipe u8: >255 anak whiteout/dir dalam
           #     satu direktori membungkus ke 0 lalu jalur cepat melewati proxy (berkas
           #     yang di-whiteout muncul lagi). Disamakan dengan readdir_count (int).
+          #   - nm_hijacked_iterate_dir(): cek opaque memanggil nm_select_rule() sesudah
+          #     rcu_read_unlock() dan tanpa nm_mutex, padahal array rule di-retire lewat
+          #     RCU saat rule berganti -> rule->flags bisa dibaca dari memori yang sudah
+          #     dibebaskan. Cek itu dibungkus rcu_read_lock(); bentuk lain = audit ulang.
           python3 - <<'NM_BACKPORT_PY'
           import sys
 
@@ -2894,6 +2898,24 @@ jobs:
               print("Ditambal: needs_proxy_count int (tidak membungkus di 256 anak)")
           else:
               print("OK: needs_proxy_count bukan u8")
+
+          op_lama = ("        if (!nm_is_uid_blocked(fsuid) && (rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))\n"
+                     "            opaque = true;\n")
+          op_baru = ("        rcu_read_lock();\n" + op_lama +
+                     "        rcu_read_unlock();\n")
+          i = src.find("static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)\n{")
+          j = src.find("\n}\n", i) if i >= 0 else -1
+          if i < 0 or j < 0:
+              print("OK: nm_hijacked_iterate_dir() berubah bentuk di hulu - cek opaque tidak disentuh")
+          elif op_baru in src[i:j]:
+              print("OK: cek opaque nm_hijacked_iterate_dir() sudah di bawah RCU")
+          elif src[i:j].count(op_lama) == 1:
+              src = src[:i] + src[i:j].replace(op_lama, op_baru) + src[j:]
+              with open("fs/nomount/nomount.c", "w") as f:
+                  f.write(src)
+              print("Ditambal: cek opaque nm_hijacked_iterate_dir() di bawah rcu_read_lock()")
+          else:
+              sys.exit("ERROR: bentuk cek opaque nm_hijacked_iterate_dir() berubah - audit ulang")
           NM_BACKPORT_PY
 
           # Penjaga sentinel -2L, evict inode virtual generik, dan encode_fh FS 4.14
