@@ -34,6 +34,9 @@
 
 // common
 #include <asm/current.h>
+// asm/syscall.h is not self-contained on old arm64 (pt_regs, pr_warning), CONFIG_COMPAT=n breaks w/o these
+#include <linux/kernel.h>
+#include <linux/ptrace.h>
 #include <asm/syscall.h>
 #include <crypto/hash.h>
 #include <generated/compile.h>

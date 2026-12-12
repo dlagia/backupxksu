@@ -2484,12 +2484,12 @@ jobs:
 
           patch_exact(
               "KernelSU/kernel/feature/selinux_hide.c",
-              "\tpr_info_ratelimited(\"selinux_hide: setprocattr: destroy: %.*s\\n\", size, str);\n"
+              "\tpr_info_ratelimited(\"selinux_hide: setprocattr: destroy: %.*s\\n\", (int)size, str);\n"
               "\treplace_after_second_colon((char *)str, size);\n"
               "\tdo_useless_alloc(size);\n"
               "\treturn 0;\n"
               "}\n",
-              "\tpr_info_ratelimited(\"selinux_hide: setprocattr: destroy: %.*s\\n\", size, str);\n"
+              "\tpr_info_ratelimited(\"selinux_hide: setprocattr: destroy: %.*s\\n\", (int)size, str);\n"
               "\treplace_after_second_colon((char *)str, size);\n"
               "\tdo_useless_alloc(size);\n"
               "\treturn 0;\n"
@@ -2514,11 +2514,11 @@ jobs:
 
           patch_exact(
               "KernelSU/kernel/feature/selinux_hide.c",
-              "\tpr_info_ratelimited(\"selinux_hide: inode_setxattr: destroy: %.*s\\n\", size, str);\n"
+              "\tpr_info_ratelimited(\"selinux_hide: inode_setxattr: destroy: %.*s\\n\", (int)size, str);\n"
               "\treplace_after_second_colon((char *)str, size);\n"
               "\treturn 0;\n"
               "}\n",
-              "\tpr_info_ratelimited(\"selinux_hide: inode_setxattr: destroy: %.*s\\n\", size, str);\n"
+              "\tpr_info_ratelimited(\"selinux_hide: inode_setxattr: destroy: %.*s\\n\", (int)size, str);\n"
               "\treplace_after_second_colon((char *)str, size);\n"
               "\treturn 0;\n"
               "#endif\n"

@@ -64,7 +64,7 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 	if (!ksu_should_destroy_context(str, size, true))
 		return 0;
 	
-	pr_info_ratelimited("selinux_hide: setprocattr: destroy: %.*s\n", size, str);
+	pr_info_ratelimited("selinux_hide: setprocattr: destroy: %.*s\n", (int)size, str);
 	replace_after_second_colon((char *)str, size);
 	do_useless_alloc(size);
 	return 0;
@@ -134,7 +134,7 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 	}
 #endif
 	// destroy
-	pr_info_ratelimited("selinux_hide: inode_setxattr: destroy: %.*s\n", size, str);
+	pr_info_ratelimited("selinux_hide: inode_setxattr: destroy: %.*s\n", (int)size, str);
 	replace_after_second_colon((char *)str, size);
 	return 0;
 }
