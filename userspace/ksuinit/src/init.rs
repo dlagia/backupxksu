@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use rustix::fs::{Mode, symlink, unlink};
 use rustix::{
     fs::{Access, CWD, FileType, access, makedev, mkdir, mknodat},
-    mount::{UnmountFlags, mount, unmount, MountFlags},
+    mount::{MountFlags, UnmountFlags, mount, unmount},
 };
 
 struct AutoUmount {
@@ -27,7 +27,7 @@ fn mount_filesystem(name: &str, mountpoint: &str) -> Result<()> {
         ErrorKind::AlreadyExists => Ok(()),
         _ => Err(err),
     })?;
-    
+
     mount(name, mountpoint, name, MountFlags::empty(), "")?;
     Ok(())
 }
