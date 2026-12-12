@@ -40,6 +40,11 @@ on:
           - 'lengkap'
           - 'kernel-saja'
           - 'manager-saja'
+      debug:
+        description: 'Kernel debug KASAN + lockdep (lambat, hanya untuk uji bug; rilis jadi prerelease, Latest tidak berubah)'
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [ final ]
     paths:
@@ -85,6 +90,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PEMICU: ${{ github.event_name }}
           MODE_IN: ${{ inputs.mode || 'otomatis' }}
+          DEBUG_IN: ${{ inputs.debug && '1' || '0' }}
         run: |
           set +e -uo pipefail
 
@@ -204,6 +210,10 @@ jobs:
                 evaluasi_otomatis
                 ;;
             esac
+          fi
+          if [ "$DEBUG_IN" = "1" ] && [ "$build_kernel" = "0" ]; then
+            build_kernel=1
+            alasan="${alasan}; debug=true -> build_kernel dinaikkan ke 1"
           fi
 
           # Jaring kelengkapan & sinkronisasi rilis terpadu: jangan pernah merilis
@@ -3194,6 +3204,8 @@ jobs:
 
       - name: Aktifkan xxKSU, SUSFS, NoMount & BBR+fq di defconfig
         working-directory: kernel
+        env:
+          DEBUG_IN: ${{ inputs.debug && '1' || '0' }}
         run: |
           set -euo pipefail
           DEF=arch/arm64/configs/rosemary_defconfig
@@ -3235,6 +3247,20 @@ jobs:
             echo "CONFIG_DEFAULT_FQ=y"
             echo ""
           } >> "$DEF"
+          # debug=true: KASAN generic (outline = Image lebih kecil) + lockdep.
+          # KASAN_STACK ikut =1 (CC_IS_CLANG tidak ada di 4.14 ini); aman di
+          # clang >= 9 dan arm64 menggandakan stack thread saat KASAN.
+          if [ "$DEBUG_IN" = "1" ]; then
+            {
+              echo "CONFIG_KASAN=y"
+              echo "CONFIG_KASAN_GENERIC=y"
+              echo "CONFIG_KASAN_OUTLINE=y"
+              echo "CONFIG_PROVE_LOCKING=y"
+              echo "CONFIG_DEBUG_ATOMIC_SLEEP=y"
+              echo ""
+            } >> "$DEF"
+            echo "DEBUG: KASAN + lockdep ditambahkan ke defconfig"
+          fi
           RESIDU_RE='^(CONFIG_REKERNEL|CONFIG_BBG|CONFIG_BASEBAND_GUARD)\b|^# CONFIG_(REKERNEL|BBG|BASEBAND_GUARD) '
           if grep -qE "$RESIDU_RE" "$DEF"; then
             sed -i -E "/$RESIDU_RE/d" "$DEF"
@@ -3282,6 +3308,8 @@ jobs:
 
       - name: Compile kernel
         working-directory: kernel
+        env:
+          DEBUG_IN: ${{ inputs.debug && '1' || '0' }}
         run: |
           export PATH="$GITHUB_WORKSPACE/clang-proton/bin:$PATH"
           export ARCH=arm64
@@ -3337,6 +3365,13 @@ jobs:
             grep -qx "$baris" Makefile
           done
           grep -qxE 'EXTRAVERSION = ?' Makefile
+          if [ "$DEBUG_IN" = "1" ]; then
+            for opt in CONFIG_KASAN CONFIG_KASAN_GENERIC CONFIG_KASAN_OUTLINE \
+              CONFIG_PROVE_LOCKING CONFIG_LOCKDEP CONFIG_PROVE_RCU CONFIG_DEBUG_ATOMIC_SLEEP; do
+              grep -q "^${opt}=y\$" out/.config || { echo "ERROR: debug ${opt} bukan =y"; exit 1; }
+            done
+            echo "OK: KASAN + lockdep aktif di .config"
+          fi
           echo "OK: seluruh assert .config lolos"
 
           set -o pipefail
@@ -3637,6 +3672,7 @@ jobs:
           KIMG_NAME: ${{ steps.kimg.outputs.name }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          DEBUG_IN: ${{ inputs.debug && '1' || '0' }}
         run: |
           set -euo pipefail
           AK3_OK=0
@@ -3707,7 +3743,8 @@ jobs:
           ANYKERNEL_SH
 
           cp "$KIMG_PATH" "AnyKernel3/$KIMG_NAME"
-          ZIP="rosemary-xxksu-susfs-nomount-$(date -u +%Y%m%d-%H%M%S).zip"
+          SUF=""; [ "$DEBUG_IN" = "1" ] && SUF="-debug-kasan-lockdep"
+          ZIP="rosemary-xxksu-susfs-nomount${SUF}-$(date -u +%Y%m%d-%H%M%S).zip"
           ( cd AnyKernel3 && zip -r9 "../$ZIP" . -x '.git*' )
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
           unzip -l "$ZIP" | awk 'NR<=20'
@@ -4090,6 +4127,7 @@ jobs:
           BUILT_KERNEL: ${{ needs.gerbang.outputs.build_kernel }}
           BUILT_MANAGER: ${{ needs.gerbang.outputs.build_manager }}
           PREV_TAG: ${{ needs.gerbang.outputs.prev_tag }}
+          DEBUG_IN: ${{ inputs.debug && '1' || '0' }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -4215,13 +4253,16 @@ jobs:
           # ---- 4. Terbitkan Release terpadu ----
           TAG="build-$(date -u +%Y%m%d-%H%M%S)"
           REL_UJI=()
-          if [ "$GITHUB_REF" != "refs/heads/final" ]; then
+          if [ "$GITHUB_REF" != "refs/heads/final" ] || [ "$DEBUG_IN" = "1" ]; then
             REL_UJI=(--prerelease --latest=false)
           fi
 
           {
             if [ "$GITHUB_REF" != "refs/heads/final" ]; then
               printf '> **BUILD UJI cabang `%s`** (prerelease). Rilis `final` tetap jadi "Latest".\n\n' "$GITHUB_REF_NAME"
+            fi
+            if [ "$DEBUG_IN" = "1" ]; then
+              printf '> **KERNEL DEBUG KASAN + lockdep** (prerelease, lambat & boros RAM). Hanya untuk uji bug: flash, pakai normal, lalu `dmesg | grep -E "KASAN|lockdep|possible .*deadlock|sleeping function|suspicious RCU"`. Bukan rilis harian.\n\n'
             fi
             printf '## Rilis Terpadu Rosemary Kernel + xxKSU Manager (`%s`)\n\n' "$TAG"
             printf 'Dibangun dari commit `%s` (satu repo terpadu `dlagia/backupxksu`).\n\n' "${GITHUB_SHA:0:9}"

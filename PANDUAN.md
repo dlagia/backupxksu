@@ -42,6 +42,8 @@ Saat menekan **Run workflow** di **Bangun Kernel & Manager (All-in-One)**, terse
 - **`kernel-saja`**: membangun ulang kernel saja (~3,5 menit) dan mewariskan APK Manager + `ksud` dari rilis `Latest` (tetap diverifikasi ulang tanda tangan v2 `0x363`-nya).
 - **`manager-saja`**: membangun ulang Manager APK + `ksud` saja dan mewariskan `.zip` kernel dari rilis `Latest`.
 
+Centang **`debug`** untuk kernel uji bug: KASAN (generic, outline) + lockdep (`PROVE_LOCKING`, `PROVE_RCU`, `DEBUG_ATOMIC_SLEEP`). Kernel selalu dibangun, `.zip` bernama `...-debug-kasan-lockdep-...`, dan rilisnya **prerelease** sehingga `Latest` tidak berubah. Kernel ini lambat dan boros RAM: flash, pakai seperti biasa (root, modul, SUSFS, NoMount), lalu cek `dmesg | grep -E "KASAN|lockdep|possible .*deadlock|sleeping function|suspicious RCU"`. Lockdep mati sendiri setelah laporan pertama, jadi laporan dari driver vendor MTK bisa menutupi laporan berikutnya. Kembali ke `.zip` dari `Latest` setelah selesai.
+
 > **Catatan keamanan rilis**: Setiap rilis terpadu (`build-YYYYMMDD-HHMMSS`) **selalu** membawa lengkap `.zip` kernel, `.apk` Manager, `ksud-aarch64-linux-android`, `SHA256SUMS.txt`, dan `ringkasan-log.txt`. Jika suatu sisi belum ada di `Latest`, `gerbang` otomatis menaikkannya untuk dibangun.
 
 ---
