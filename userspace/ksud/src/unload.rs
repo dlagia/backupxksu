@@ -37,7 +37,7 @@ fn find_su_domain_pids() -> Vec<i32> {
     pids
 }
 
-/// Find PIDs of processes holding ksu_driver or ksu_fdwrapper file descriptors.
+/// Find PIDs holding KernelSU driver, wrapper, sulog or UID policy file descriptors.
 /// Returns a list of PIDs excluding our own.
 fn find_ksu_fd_holders() -> Vec<i32> {
     let my_pid = std::process::id() as i32;
@@ -68,6 +68,7 @@ fn find_ksu_fd_holders() -> Vec<i32> {
                 if target_str.contains("[ksu_driver")
                     || target_str.contains("[ksu_fdwrapper]")
                     || target_str.contains("[ksu_sulog]")
+                    || target_str.contains("[ksu_uid_policy]")
                 {
                     pids.push(pid);
                     break;
@@ -87,7 +88,7 @@ fn kill_pids(pids: &[i32], signal: i32) {
     }
 }
 
-/// Close all ksu_driver and ksu_fdwrapper fds held by the current process.
+/// Close KernelSU driver, wrapper, sulog and UID policy fds held by the current process.
 fn close_ksu_fds() {
     let Ok(entries) = fs::read_dir("/proc/self/fd") else {
         return;
@@ -102,6 +103,7 @@ fn close_ksu_fds() {
             if target_str.contains("[ksu_driver")
                 || target_str.contains("[ksu_fdwrapper]")
                 || target_str.contains("[ksu_sulog]")
+                || target_str.contains("[ksu_uid_policy]")
             {
                 info!("unload: closing fd {fd} -> {target_str}");
                 unsafe {
@@ -158,7 +160,7 @@ pub fn unload() -> Result<()> {
         }
     }
 
-    // 3. Close all our own ksu_driver, ksu_fdwrapper, and ksu_sulog fds
+    // 3. Close all our own KernelSU fds
     info!("unload: closing all ksu fds...");
     close_ksu_fds();
 

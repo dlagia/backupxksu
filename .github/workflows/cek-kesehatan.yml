@@ -3,7 +3,7 @@
 #
 # Dirancang supaya pemilik repo bisa memverifikasi sendiri kesehatan seluruh
 # sistem (pins.env, semua workflow, kunci tanda tangan dummy.keystore vs
-# apk_sign.c, UAPI v6, KSU_VERSION, regex update Downloader.kt, dry-run patch
+# apk_sign.c, UAPI v7, KSU_VERSION, regex update Downloader.kt, dry-run patch
 # Najip 0002 + SELinux timing terhadap kernel/, kelengkapan arsip-sumber, dan
 # kelengkapan rilis Latest) dalam ~15 detik tanpa perlu bantuan AI.
 # ============================================================
@@ -330,7 +330,7 @@ jobs:
                   if failed:
                       sf.write("> **PERHATIAN**: Ada pemeriksaan yang **GAGAL**. Perbaiki sebelum menaikkan pin atau mem-flash rilis baru.\n")
                   else:
-                      sf.write("> **SEMUA SEHAT**: Repo terpadu, kunci signing, UAPI v6, patch SUSFS/SELinux, workflow, dan arsip dalam kondisi koheren.\n")
+                      sf.write("> **SEMUA SEHAT**: Repo terpadu, kunci signing, UAPI v7, patch SUSFS/SELinux, workflow, dan arsip dalam kondisi koheren.\n")
 
           if failed:
               sys.exit(1)

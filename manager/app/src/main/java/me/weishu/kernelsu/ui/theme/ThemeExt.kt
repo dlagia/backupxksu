@@ -1,5 +1,6 @@
 package me.weishu.kernelsu.ui.theme
 
+import android.content.Context
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
@@ -9,11 +10,13 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.expressiveLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import com.materialkolor.dynamiccolor.ColorSpec
+import com.materialkolor.dynamiccolor.DynamicScheme
 import com.materialkolor.hct.Hct
 import com.materialkolor.scheme.SchemeCmf
 import com.materialkolor.scheme.SchemeContent
@@ -25,6 +28,74 @@ import com.materialkolor.scheme.SchemeNeutral
 import com.materialkolor.scheme.SchemeRainbow
 import com.materialkolor.scheme.SchemeTonalSpot
 import com.materialkolor.scheme.SchemeVibrant
+
+@Immutable
+data class ColorButtonPalette(
+    val surfaceContainer: Color,
+    val primaryContainer: Color,
+    val tertiaryContainer: Color,
+    val primary: Color,
+    val onPrimary: Color,
+)
+
+fun ColorScheme.toColorButtonPalette(): ColorButtonPalette = ColorButtonPalette(
+    surfaceContainer = surfaceContainer,
+    primaryContainer = primaryContainer,
+    tertiaryContainer = tertiaryContainer,
+    primary = primary,
+    onPrimary = onPrimary,
+)
+
+// minSdk 26: dynamic color exists only on Android 12+, fall back to the built-in scheme below it
+fun resolveDefaultSeedColor(context: Context, isDark: Boolean): Color = when {
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+        if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    else ->
+        if (isDark) darkColorScheme() else expressiveLightColorScheme()
+}.primary
+
+private fun createDynamicScheme(
+    seedColor: Color,
+    isDark: Boolean,
+    style: PaletteStyle,
+    specVersion: ColorSpec.SpecVersion,
+): DynamicScheme {
+    val seed = listOf(Hct.fromInt(seedColor.toArgb()))
+    return when (style) {
+        PaletteStyle.Neutral -> SchemeNeutral(seed, isDark, 0.0, specVersion)
+        PaletteStyle.TonalSpot -> SchemeTonalSpot(seed, isDark, 0.0, specVersion)
+        PaletteStyle.Vibrant -> SchemeVibrant(seed, isDark, 0.0, specVersion)
+        PaletteStyle.Expressive -> SchemeExpressive(seed, isDark, 0.0, specVersion)
+        PaletteStyle.Rainbow -> SchemeRainbow(seed, isDark, 0.0, specVersion)
+        PaletteStyle.FruitSalad -> SchemeFruitSalad(seed, isDark, 0.0, specVersion)
+        PaletteStyle.Monochrome -> SchemeMonochrome(seed, isDark, 0.0, specVersion)
+        PaletteStyle.Fidelity -> SchemeFidelity(seed, isDark, 0.0, specVersion)
+        PaletteStyle.Content -> SchemeContent(seed, isDark, 0.0, specVersion)
+        PaletteStyle.Cmf -> SchemeCmf(seed, isDark, 0.0, specVersion)
+    }
+}
+
+fun computeColorButtonPalette(
+    seedColor: Color,
+    isDark: Boolean,
+    isAmoled: Boolean,
+    paletteStyle: PaletteStyle,
+    colorSpec: ColorSpec.SpecVersion,
+): ColorButtonPalette {
+    val scheme = createDynamicScheme(
+        seedColor = seedColor,
+        isDark = isDark,
+        style = paletteStyle,
+        specVersion = colorSpec.effectiveFor(paletteStyle),
+    )
+    return ColorButtonPalette(
+        surfaceContainer = if (isAmoled) Color.Black else Color(scheme.surfaceContainer),
+        primaryContainer = Color(scheme.primaryContainer),
+        tertiaryContainer = Color(scheme.tertiaryContainer),
+        primary = Color(scheme.primary),
+        onPrimary = Color(scheme.onPrimary),
+    )
+}
 
 fun ColorScheme.amoledBackground(amoled: Boolean): ColorScheme =
     if (!amoled) this
@@ -51,13 +122,7 @@ fun rememberKernelSUColorScheme(
 ): ColorScheme {
     val context = LocalContext.current
     val seed = if (seedColor == Color.Unspecified) {
-        val baseScheme = when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-                if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-            else ->
-                if (isDark) darkColorScheme() else expressiveLightColorScheme()
-        }
-        baseScheme.primary
+        remember(context, isDark) { resolveDefaultSeedColor(context, isDark) }
     } else {
         seedColor
     }
@@ -76,19 +141,7 @@ private fun rememberDynamicColorScheme(
     style: PaletteStyle,
     specVersion: ColorSpec.SpecVersion,
 ): ColorScheme = remember(seedColor, isDark, style, specVersion) {
-    val seed = listOf(Hct.fromInt(seedColor.toArgb()))
-    val scheme = when (style) {
-        PaletteStyle.Neutral -> SchemeNeutral(seed, isDark, 0.0, specVersion)
-        PaletteStyle.TonalSpot -> SchemeTonalSpot(seed, isDark, 0.0, specVersion)
-        PaletteStyle.Vibrant -> SchemeVibrant(seed, isDark, 0.0, specVersion)
-        PaletteStyle.Expressive -> SchemeExpressive(seed, isDark, 0.0, specVersion)
-        PaletteStyle.Rainbow -> SchemeRainbow(seed, isDark, 0.0, specVersion)
-        PaletteStyle.FruitSalad -> SchemeFruitSalad(seed, isDark, 0.0, specVersion)
-        PaletteStyle.Monochrome -> SchemeMonochrome(seed, isDark, 0.0, specVersion)
-        PaletteStyle.Fidelity -> SchemeFidelity(seed, isDark, 0.0, specVersion)
-        PaletteStyle.Content -> SchemeContent(seed, isDark, 0.0, specVersion)
-        PaletteStyle.Cmf -> SchemeCmf(seed, isDark, 0.0, specVersion)
-    }
+    val scheme = createDynamicScheme(seedColor, isDark, style, specVersion)
     ColorScheme(
         primary = Color(scheme.primary),
         onPrimary = Color(scheme.onPrimary),

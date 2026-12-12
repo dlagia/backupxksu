@@ -16,7 +16,7 @@ Panduan ini disusun agar semua pekerjaan rutin—memantau upstream, menaikkan pi
 | **Naikkan pin** (`naikkan-pin.yml`) | Tombol menaikkan 1 pin eksternal di `pins.env` dengan triase berkas sensitif + penjaga `# TAHAN`, menyegarkan Issue, dan otomatis membangun kernel baru (mewariskan APK Manager yang sudah sinkron). |
 | **Tandai terbukti boot** (`tandai-boot.yml`) | Tombol menandai rilis yang sudah diflash & boot normal sebagai `titik-YYYYMMDD-HHMMSS` (judul menjadi `TERBUKTI BOOT - build-...`, kebal dari penghapusan). |
 | **Kembali ke titik** (`kembali-ke-titik.yml`) | Tombol rollback 1-klik: mencetak tautan langsung `.zip` kernel dan `.apk` Manager dari `titik-*`, serta mengembalikan `pins.env`. |
-| **Audit & Cek Kesehatan Mandiri** (`cek-kesehatan.yml`) | Pemeriksaan mandiri 1-klik (~15 detik) atas `pins.env`, 8 workflow, `dummy.keystore` vs `apk_sign.c`, UAPI v6, dry-run Najip `0002` + anchor SELinux timing, `arsip-sumber`, dan rilis `Latest`. |
+| **Audit & Cek Kesehatan Mandiri** (`cek-kesehatan.yml`) | Pemeriksaan mandiri 1-klik (~15 detik) atas `pins.env`, 8 workflow, `dummy.keystore` vs `apk_sign.c`, UAPI v7, dry-run Najip `0002` + anchor SELinux timing, `arsip-sumber`, dan rilis `Latest`. |
 | **Bersihkan** (`bersihkan.yml`) | Pembersih otomatis tiap Minggu (09:41 WIB) untuk rilis uji > 14 hari (tidak pernah menghapus `titik-*`, `Latest`, 3 rilis terbaru, `v*`, `arsip-sumber`, maupun 1 `ccache` terbaru milik `final`). |
 
 ### Tujuh Pin Eksternal (`pins.env`)
@@ -55,7 +55,7 @@ Saat menekan **Run workflow** di **Bangun Kernel & Manager (All-in-One)**, terse
    - **PERLU AUDIT / ORPHAN**: baca tautan `diff:` di Issue dulu (lihat Bagian 4).
 2. **Tunggu build hijau** (~3,5–5 menit).
    - Build kernel wajib lolos **8/8 bukti biner ARM64** pada `Image.gz-dtb`.
-   - Build Manager wajib lolos verifikasi **APK Sig Block 42** (`0x363` / `4359c171...`), ABI `arm64-v8a`, dan UAPI v6.
+   - Build Manager wajib lolos verifikasi **APK Sig Block 42** (`0x363` / `4359c171...`), ABI `arm64-v8a`, dan UAPI v7.
 3. **Cek bagian "Banding log dengan titik terbukti boot"** di halaman Releases:
    - **SAMA**: aman untuk diuji.
    - Ada **`error`** atau **`rej`** **NAIK**: baca log run sebelum flash.

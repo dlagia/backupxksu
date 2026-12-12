@@ -18,7 +18,7 @@
 #   3. build-ksud +   : (paralel dengan build-kernel) kompilasi ksud aarch64 +
 #      build-manager +  Gradle assembleRelease + repack arm64-v8a non-GKI
 #      repack-manager   v2-only dummy.keystore (0x363 / 4359c171...) + gerbang
-#                       verifikasi APK Sig Block 42, ABI, package, UAPI v6.
+#                       verifikasi APK Sig Block 42, ABI, package, UAPI v7.
 #   4. terbit-rilis   : terbitkan SATU rilis terpadu (build-YYYYMMDD-HHMMSS)
 #                       berisi .zip + .apk + ksud + SHA256SUMS.txt +
 #                       ringkasan-log.txt + banding log dengan titik-*.
@@ -4206,7 +4206,7 @@ jobs:
             printf '| Bagian | Versi / Commit | Status |\n|---|---|---|\n'
             printf '| **Kernel AnyKernel3** | `%s` (`4.14.186-perf`, 8/8 bukti ARM64) | %s |\n' "$ZIP" "$KERNEL_MODE"
             printf '| **Manager APK** | `%s` (`me.weishu.kernelsu`, `arm64-v8a`, v2-only `0x363`) | %s |\n' "$APK_NAME" "$MANAGER_MODE"
-            printf '| **xxKSU** | `%s` (`KSU_VERSION=%s`, UAPI v`%s`) | pohon repo ini |\n' "$KSU_SHA" "$KSU_VER" "${KUAPI:-6}"
+            printf '| **xxKSU** | `%s` (`KSU_VERSION=%s`, UAPI v`%s`) | pohon repo ini |\n' "$KSU_SHA" "$KSU_VER" "${KUAPI:-?}"
             printf '| **Kernel source** | `rosemary-13` @ `%s` (4.14.357 LTS OpenELA) | di-PIN |\n' "$KERNEL_SHA"
             printf '| **SUSFS** | `%s` @ `%s` (ala Najip + filter SELinux native A-B) | di-PIN |\n' "$SUSFS_VER" "$SUSFS_SHA"
             printf '| **Najip lifecycle 0002** | `%s` (+ perbaikan `TIF_PROC_UMOUNTED`) | di-PIN |\n' "$NAJIP_SHA"

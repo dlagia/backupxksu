@@ -19,7 +19,7 @@
 /userspace/ksud/              # Userspace daemon - Rust binary for userspace-kernel communication
 /userspace/ksuinit/           # Early-init helper crate - Rust library used by ksud
 /manager/                     # Android manager app - Kotlin/Jetpack Compose UI
-/uapi/                        # Shared kernel/userspace UAPI headers (v6)
+/uapi/                        # Shared kernel/userspace UAPI headers (v7)
 /.github/workflows/           # CI/CD workflows for building and auditing
 /scripts/                     # Helper scripts (Python & 010 Editor allowlist template)
 ```
