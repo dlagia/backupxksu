@@ -16,7 +16,7 @@ Panduan ini disusun agar semua pekerjaan rutin—memantau upstream, menaikkan pi
 | **Naikkan pin** (`naikkan-pin.yml`) | Tombol menaikkan 1 pin eksternal di `pins.env` dengan triase berkas sensitif + penjaga `# TAHAN`, menyegarkan Issue, dan otomatis membangun kernel baru (mewariskan APK Manager yang sudah sinkron). |
 | **Tandai terbukti boot** (`tandai-boot.yml`) | Tombol menandai rilis yang sudah diflash & boot normal sebagai `titik-YYYYMMDD-HHMMSS` (judul menjadi `TERBUKTI BOOT - build-...`, kebal dari penghapusan). |
 | **Kembali ke titik** (`kembali-ke-titik.yml`) | Tombol rollback 1-klik: mencetak tautan langsung `.zip` kernel dan `.apk` Manager dari `titik-*`, serta mengembalikan `pins.env`. |
-| **Audit & Cek Kesehatan Mandiri** (`cek-kesehatan.yml`) | Pemeriksaan mandiri 1-klik (~15 detik) atas `pins.env`, 8 workflow, `dummy.keystore` vs `apk_sign.c`, UAPI v7, dry-run Najip `0002` + anchor SELinux timing, `arsip-sumber`, dan rilis `Latest`. |
+| **Audit & Cek Kesehatan Mandiri** (`cek-kesehatan.yml`) | Pemeriksaan mandiri 1-klik (~15 detik) atas `pins.env`, 8 workflow, sertifikat `manager/release-cert.der` vs `apk_sign.c`, UAPI v7, dry-run Najip `0002` + anchor SELinux timing, `arsip-sumber`, dan rilis `Latest`. |
 | **Bersihkan** (`bersihkan.yml`) | Pembersih otomatis tiap Minggu (09:41 WIB) untuk rilis uji > 14 hari (tidak pernah menghapus `titik-*`, `Latest`, 3 rilis terbaru, `v*`, `arsip-sumber`, maupun 1 `ccache` terbaru milik `final`). |
 
 ### Tujuh Pin Eksternal (`pins.env`)
@@ -39,7 +39,7 @@ Saat menekan **Run workflow** di **Bangun Kernel & Manager (All-in-One)**, terse
 
 - **`otomatis`** *(bawaan)*: membandingkan commit sekarang dengan rilis `Latest`, lalu hanya membangun sisi yang berubah (kernel, Manager, atau keduanya).
 - **`lengkap`**: membangun ulang **Kernel + Manager + ksud** secara paralel (~5 menit) dalam satu rilis baru.
-- **`kernel-saja`**: membangun ulang kernel saja (~3,5 menit) dan mewariskan APK Manager + `ksud` dari rilis `Latest` (tetap diverifikasi ulang tanda tangan v2 `0x363`-nya).
+- **`kernel-saja`**: membangun ulang kernel saja (~3,5 menit) dan mewariskan APK Manager + `ksud` dari rilis `Latest` (tetap diverifikasi ulang tanda tangan v2 `0x2d9`-nya).
 - **`manager-saja`**: membangun ulang Manager APK + `ksud` saja dan mewariskan `.zip` kernel dari rilis `Latest`.
 
 Centang **`debug`** untuk kernel uji bug: KASAN (generic, outline) + lockdep (`PROVE_LOCKING`, `PROVE_RCU`, `DEBUG_ATOMIC_SLEEP`). Kernel selalu dibangun, `.zip` bernama `...-debug-kasan-lockdep-...`, dan rilisnya **prerelease** sehingga `Latest` tidak berubah. Kernel ini lambat dan boros RAM: flash, pakai seperti biasa (root, modul, SUSFS, NoMount), lalu cek `dmesg | grep -E "KASAN|lockdep|possible .*deadlock|sleeping function|suspicious RCU"`. Lockdep mati sendiri setelah laporan pertama, jadi laporan dari driver vendor MTK bisa menutupi laporan berikutnya. Kembali ke `.zip` dari `Latest` setelah selesai.
@@ -57,7 +57,7 @@ Centang **`debug`** untuk kernel uji bug: KASAN (generic, outline) + lockdep (`P
    - **PERLU AUDIT / ORPHAN**: baca tautan `diff:` di Issue dulu (lihat Bagian 4).
 2. **Tunggu build hijau** (~3,5–5 menit).
    - Build kernel wajib lolos **8/8 bukti biner ARM64** pada `Image.gz-dtb`.
-   - Build Manager wajib lolos verifikasi **APK Sig Block 42** (`0x363` / `4359c171...`), ABI `arm64-v8a`, dan UAPI v7.
+   - Build Manager wajib lolos verifikasi **APK Sig Block 42** (`0x2d9` / `d46749c9...`), ABI `arm64-v8a`, dan UAPI v7.
 3. **Cek bagian "Banding log dengan titik terbukti boot"** di halaman Releases:
    - **SAMA**: aman untuk diuji.
    - Ada **`error`** atau **`rej`** **NAIK**: baca log run sebelum flash.

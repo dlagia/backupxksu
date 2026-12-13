@@ -8,3 +8,10 @@ __pycache__
 /dist
 /repack-config.json
 /userspace/ksud/.lkm_image_bootstrap.o
+
+# private signing material must never be committed (public cert: manager/release-cert.der)
+*.p12
+*.pfx
+*.jks
+*.keystore
+/manager/sign.properties

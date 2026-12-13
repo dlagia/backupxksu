@@ -17,7 +17,7 @@
 #                       verifikasi biner ARM64 (8 bukti pada Image.gz-dtb) + AK3.
 #   3. build-ksud +   : (paralel dengan build-kernel) kompilasi ksud aarch64 +
 #      build-manager +  Gradle assembleRelease + repack arm64-v8a non-GKI
-#      repack-manager   v2-only dummy.keystore (0x363 / 4359c171...) + gerbang
+#      repack-manager   v2-only kunci rilis privat (0x2d9 / d46749c9...) + gerbang
 #                       verifikasi APK Sig Block 42, ABI, package, UAPI v7.
 #   4. terbit-rilis   : terbitkan SATU rilis terpadu (build-YYYYMMDD-HHMMSS)
 #                       berisi .zip + .apk + ksud + SHA256SUMS.txt +
@@ -232,6 +232,7 @@ jobs:
             CUR_KUAPI=$(ambil_teks "kernel/include/uapi/supercall.h" "$GITHUB_SHA" | grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' | awk '{print $2}' | head -n1 || true)
             CUR_MUAPI=$(ambil_teks "uapi/supercall.h" "$GITHUB_SHA" | grep -oE 'KERNEL_SU_UAPI_VERSION = [0-9]+' | awk '{print $3}' | head -n1 || true)
             CUR_KPKG=$(ambil_teks "kernel/Makefile" "$GITHUB_SHA" | sed -n 's/^KSU_PACKAGE_NAME := //p' | head -n1 || true)
+            CUR_KSIG=$(ambil_teks "kernel/manager/apk_sign.c" "$GITHUB_SHA" | grep -oE 'check_v2_signature\(path, 0x[0-9a-f]+, "[0-9a-f]{64}"\)' | head -n1 || true)
             if [ -z "$CUR_KUAPI" ] || [ -z "$CUR_MUAPI" ] || [ "$CUR_KUAPI" != "$CUR_MUAPI" ]; then
               echo "::error::UAPI mismatch pada commit ini: kernel=${CUR_KUAPI:-?} != manager=${CUR_MUAPI:-?}"
               exit 1
@@ -248,10 +249,11 @@ jobs:
               PREV_KUAPI=$(ambil_teks "kernel/include/uapi/supercall.h" "$BASIS" | grep -oE 'KERNEL_SU_UAPI_VERSION [0-9]+' | awk '{print $2}' | head -n1 || true)
               PREV_MUAPI=$(ambil_teks "uapi/supercall.h" "$BASIS" | grep -oE 'KERNEL_SU_UAPI_VERSION = [0-9]+' | awk '{print $3}' | head -n1 || true)
               PREV_KPKG=$(ambil_teks "kernel/Makefile" "$BASIS" | sed -n 's/^KSU_PACKAGE_NAME := //p' | head -n1 || true)
-              if [ "$PREV_KUAPI" != "$CUR_KUAPI" ] || [ "$PREV_MUAPI" != "$CUR_MUAPI" ] || [ "$PREV_KPKG" != "$CUR_KPKG" ]; then
+              PREV_KSIG=$(ambil_teks "kernel/manager/apk_sign.c" "$BASIS" | grep -oE 'check_v2_signature\(path, 0x[0-9a-f]+, "[0-9a-f]{64}"\)' | head -n1 || true)
+              if [ "$PREV_KUAPI" != "$CUR_KUAPI" ] || [ "$PREV_MUAPI" != "$CUR_MUAPI" ] || [ "$PREV_KPKG" != "$CUR_KPKG" ] || [ "$PREV_KSIG" != "$CUR_KSIG" ]; then
                 build_kernel=1
                 build_manager=1
-                alasan="${alasan}; kontrak UAPI/package berubah vs ${LATEST_TAG} (uapi ${PREV_KUAPI:-?}/${PREV_MUAPI:-?} -> ${CUR_KUAPI}/${CUR_MUAPI}, pkg ${PREV_KPKG:-?} -> ${CUR_KPKG:-?}) -> bangun kernel + manager bersama"
+                alasan="${alasan}; kontrak UAPI/package/kunci manager berubah vs ${LATEST_TAG} (uapi ${PREV_KUAPI:-?}/${PREV_MUAPI:-?} -> ${CUR_KUAPI}/${CUR_MUAPI}, pkg ${PREV_KPKG:-?} -> ${CUR_KPKG:-?}, sig ${PREV_KSIG:-?} -> ${CUR_KSIG:-?}) -> bangun kernel + manager bersama"
               fi
             fi
           fi
@@ -3829,7 +3831,7 @@ jobs:
 
   # ============================================================
   # Jobs 3a/3b/3c (Paralel dengan build-kernel):
-  # Build ksud + Manager APK arm64-v8a non-GKI (v2-only dummy.keystore)
+  # Build ksud + Manager APK arm64-v8a non-GKI (v2-only kunci rilis privat)
   # ============================================================
   build-ksud:
     needs: gerbang
@@ -3854,13 +3856,29 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Tulis konfigurasi signing (dummy.keystore)
+      # Kunci rilis privat hanya ada di Secrets (dummy.keystore publik tidak lagi
+      # dipercaya kernel). Sertifikat publiknya: manager/release-cert.der.
+      - name: Tulis konfigurasi signing (kunci rilis privat dari Secrets)
+        env:
+          KS_B64: ${{ secrets.MANAGER_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.MANAGER_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.MANAGER_KEY_ALIAS }}
         run: |
+          set -euo pipefail
+          for v in KS_B64 KS_PASS KS_ALIAS; do
+            test -n "${!v}" || { echo "::error::secret untuk ${v} kosong (MANAGER_KEYSTORE_B64 / MANAGER_KEYSTORE_PASSWORD / MANAGER_KEY_ALIAS)"; exit 1; }
+          done
+          # gradle.properties memaknai \ : = - batasi ke karakter aman
+          printf '%s' "$KS_PASS" | grep -qxE '[A-Za-z0-9]+' || { echo "::error::MANAGER_KEYSTORE_PASSWORD harus alfanumerik"; exit 1; }
+          printf '%s' "$KS_ALIAS" | grep -qxE '[A-Za-z0-9_.-]+' || { echo "::error::MANAGER_KEY_ALIAS tidak valid"; exit 1; }
+          umask 077
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          test -s "$RUNNER_TEMP/release.p12"
           {
-            echo KEYSTORE_PASSWORD='password'
-            echo KEY_ALIAS='alias'
-            echo KEY_PASSWORD='password'
-            echo KEYSTORE_FILE='dummy.keystore'
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$KS_ALIAS"
+            echo "KEY_PASSWORD=$KS_PASS"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.p12"
           } >> gradle.properties
 
       - name: Setup Java 21
@@ -3938,17 +3956,27 @@ jobs:
       - name: Repack APK arm64-v8a non-GKI & tanda tangan v2-only
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          KS_B64: ${{ secrets.MANAGER_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.MANAGER_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.MANAGER_KEY_ALIAS }}
         run: |
           set -euo pipefail
+          for v in KS_B64 KS_PASS KS_ALIAS; do
+            test -n "${!v}" || { echo "::error::secret untuk ${v} kosong (MANAGER_KEYSTORE_B64 / MANAGER_KEYSTORE_PASSWORD / MANAGER_KEY_ALIAS)"; exit 1; }
+          done
+          umask 077
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          test -s "$RUNNER_TEMP/release.p12"
           python3 repack_apk.py repack \
             -b release \
             -t release \
             -a arm64-v8a \
-            -K manager/dummy.keystore \
-            -A alias \
-            -P password \
-            -S password \
+            -K "$RUNNER_TEMP/release.p12" \
+            -A "$KS_ALIAS" \
+            -P "$KS_PASS" \
+            -S "$KS_PASS" \
             --strip
+          rm -f "$RUNNER_TEMP/release.p12"
 
       - name: Verifikasi signature v2-only, ABI, nama berkas Downloader.kt & sinkronisasi kernel
         run: |
@@ -3976,7 +4004,7 @@ jobs:
           printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): false"
           printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
           printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): false"
-          EXPECTED_HASH="4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
+          EXPECTED_HASH="d46749c91663b7fb5db873a8ef0ff791647fccffd870b436dd129f15a7f349c9"
           printf '%s\n' "$VERIFY_OUT" | grep -qE "(Signer #1|V2 Signer:) certificate SHA-256 digest: ${EXPECTED_HASH}"
 
           # Parser biner APK Sig Block 42 identik dengan kernel/manager/apk_sign.c
@@ -3984,7 +4012,7 @@ jobs:
           import hashlib, struct, sys, zipfile
 
           apk_path, expected_hash = sys.argv[1], sys.argv[2]
-          expected_size = 0x363
+          expected_size = 0x2d9
           data = open(apk_path, "rb").read()
           fsize = len(data)
 
@@ -4038,7 +4066,7 @@ jobs:
           assert arches == ["arm64-v8a"], f"ABI harus arm64-v8a saja, aktual: {arches}"
           for req in ("lib/arm64-v8a/libksud.so", "lib/arm64-v8a/libkernelsu.so", "lib/arm64-v8a/libadbroot.so"):
               assert req in libs, f"Hilang dari APK: {req}"
-          print(f"OK: APK Sig Block 42 lolos (0x363 / {expected_hash[:16]}...), libs={libs}")
+          print(f"OK: APK Sig Block 42 lolos (0x2d9 / {expected_hash[:16]}...), libs={libs}")
           VERIFY_V2_PY
 
           BADGING=$("$AAPT2" dump badging "$APK")
@@ -4055,7 +4083,7 @@ jobs:
           test "$PKG" = "$KPKG"
           test "$KVER" -ge "$MIN_KVER"
           test "$KUAPI" = "$MUAPI"
-          grep -qF 'check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549")' kernel/manager/apk_sign.c
+          grep -qF 'check_v2_signature(path, 0x2d9, "d46749c91663b7fb5db873a8ef0ff791647fccffd870b436dd129f15a7f349c9")' kernel/manager/apk_sign.c
 
           cat > dist/manager-meta.env <<EOF
           APK_NAME=${APK_BASE}
@@ -4221,13 +4249,13 @@ jobs:
                   pos += ln + 4
                   cert_len = struct.unpack_from("<I", data, pos)[0]; pos += 4
                   cert = data[pos : pos + cert_len]
-                  assert cert_len == 0x363
-                  assert hashlib.sha256(cert).hexdigest() == "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
+                  assert cert_len == 0x2d9
+                  assert hashlib.sha256(cert).hexdigest() == "d46749c91663b7fb5db873a8ef0ff791647fccffd870b436dd129f15a7f349c9"
                   ok = True
               elif blk_id != 0x42726577:
                   raise AssertionError(f"Unexpected signature block id: {hex(blk_id)}")
               pos = pair_end
-          assert v2_blocks == 1 and ok, "APK warisan gagal verifikasi v2 0x363"
+          assert v2_blocks == 1 and ok, "APK warisan gagal verifikasi v2 0x2d9"
           with zipfile.ZipFile(apk, "r") as zf:
               libs = sorted(n for n in zf.namelist() if n.startswith("lib/"))
           arches = sorted({n.split("/")[1] for n in libs if len(n.split("/")) >= 3})
@@ -4244,7 +4272,7 @@ jobs:
             test -n "$KUAPI" && test "$KUAPI" = "$MUAPI"
             test "$KPKG" = "me.weishu.kernelsu"
             test "$KVER" -ge "$MIN_KVER"
-            grep -qF 'check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549")' kernel/manager/apk_sign.c
+            grep -qF 'check_v2_signature(path, 0x2d9, "d46749c91663b7fb5db873a8ef0ff791647fccffd870b436dd129f15a7f349c9")' kernel/manager/apk_sign.c
             MANAGER_MODE="diwariskan & terverifikasi ulang dari \`${PREV_TAG}\`"
           fi
 
@@ -4270,7 +4298,7 @@ jobs:
             printf 'Dibangun dari commit `%s` (satu repo terpadu `dlagia/backupxksu`).\n\n' "${GITHUB_SHA:0:9}"
             printf '| Bagian | Versi / Commit | Status |\n|---|---|---|\n'
             printf '| **Kernel AnyKernel3** | `%s` (`4.14.186-perf`, 8/8 bukti ARM64) | %s |\n' "$ZIP" "$KERNEL_MODE"
-            printf '| **Manager APK** | `%s` (`me.weishu.kernelsu`, `arm64-v8a`, v2-only `0x363`) | %s |\n' "$APK_NAME" "$MANAGER_MODE"
+            printf '| **Manager APK** | `%s` (`me.weishu.kernelsu`, `arm64-v8a`, v2-only `0x2d9`) | %s |\n' "$APK_NAME" "$MANAGER_MODE"
             printf '| **xxKSU** | `%s` (`KSU_VERSION=%s`, UAPI v`%s`) | pohon repo ini |\n' "$KSU_SHA" "$KSU_VER" "${KUAPI:-?}"
             printf '| **Kernel source** | `rosemary-13` @ `%s` (4.14.357 LTS OpenELA) | di-PIN |\n' "$KERNEL_SHA"
             printf '| **SUSFS** | `%s` @ `%s` (ala Najip + filter SELinux native A-B) | di-PIN |\n' "$SUSFS_VER" "$SUSFS_SHA"
@@ -4283,8 +4311,8 @@ jobs:
             cat release-assets/SHA256SUMS.txt
             printf '```\n'
             printf '\n### Panduan singkat pasang\n\n'
-            printf -- '1. Pasang **`%s`** di HP (update in-place aman, signature `0x363` / `4359c171...` cocok `apk_sign.c`).\n' "$APK_NAME"
-            printf -- '2. Flash **`%s`** lewat TWRP / KernelSU (format AnyKernel3, langsung flash tanpa ekstrak).\n' "$ZIP"
+            printf -- '1. Flash **`%s`** lewat TWRP / KernelSU (format AnyKernel3, langsung flash tanpa ekstrak), lalu reboot.\n' "$ZIP"
+            printf -- '2. Pasang **`%s`** (signature `0x2d9` / `d46749c9...` cocok `apk_sign.c`). Bila Android menolak karena tanda tangan beda (Manager lama bertanda `dummy.keystore`), uninstall Manager lama dulu; allowlist, profil & modul di `/data/adb` tetap.\n' "$APK_NAME"
             printf -- '3. Setelah boot normal, tandai lewat Actions -> **Tandai terbukti boot**.\n'
             printf -- '- Run CI: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
           } > /tmp/notes.md

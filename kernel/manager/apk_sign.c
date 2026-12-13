@@ -321,8 +321,8 @@ int get_pkg_from_apk_dir_path(char *pkg, const char *path)
 
 bool is_manager_apk(char *path)
 {
-	// dummy.keystore
-	if (check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"))
+	// xxKSU release key (private, GitHub Secret MANAGER_KEYSTORE_B64; public cert manager/release-cert.der)
+	if (check_v2_signature(path, 0x2d9, "d46749c91663b7fb5db873a8ef0ff791647fccffd870b436dd129f15a7f349c9"))
 		return true;
 
 	// kernelsu official

@@ -2,7 +2,7 @@
 # Audit & Cek Kesehatan Mandiri - pemeriksaan menyeluruh 1 klik.
 #
 # Dirancang supaya pemilik repo bisa memverifikasi sendiri kesehatan seluruh
-# sistem (pins.env, semua workflow, kunci tanda tangan dummy.keystore vs
+# sistem (pins.env, semua workflow, sertifikat kunci rilis manager vs
 # apk_sign.c, UAPI v7, KSU_VERSION, regex update Downloader.kt, dry-run patch
 # Najip 0002 + SELinux timing terhadap kernel/, kelengkapan arsip-sumber, dan
 # kelengkapan rilis Latest) dalam ~15 detik tanpa perlu bantuan AI.
@@ -142,31 +142,26 @@ jobs:
               f"{len(wfs)} workflow, {n_uses} uses SHA40, {n_bash} blok bash -n, {n_py} blok Python" + ("" if not wf_errs else f" | ERROR: {'; '.join(wf_errs[:5])}"),
           )
 
-          # 3. Sinkronisasi Kernel <-> Manager <-> ksud <-> dummy.keystore
+          # 3. Sinkronisasi Kernel <-> Manager <-> ksud <-> sertifikat kunci rilis
+          # Kunci privat hanya di Secrets; yang diaudit sertifikat publiknya.
           sync_errs = []
-          keytool = shutil.which("keytool")
-          if not keytool and os.environ.get("JAVA_HOME"):
-              cand = os.path.join(os.environ["JAVA_HOME"], "bin", "keytool")
-              if os.path.exists(cand):
-                  keytool = cand
-          if keytool:
-              kt = subprocess.run(
-                  [keytool, "-exportcert", "-keystore", "manager/dummy.keystore", "-alias", "alias", "-storepass", "password"],
-                  capture_output=True,
-              )
-              if kt.returncode != 0:
-                  sync_errs.append("keytool gagal membaca manager/dummy.keystore")
-              else:
-                  der = kt.stdout
-                  der_sha = hashlib.sha256(der).hexdigest()
-                  if len(der) != 0x363 or der_sha != "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549":
-                      sync_errs.append(f"dummy.keystore DER mismatch: size={hex(len(der))} sha={der_sha}")
-          else:
-              sync_errs.append("keytool tidak ditemukan di runner")
+          DUMMY_SHA = "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549"
+          cert = open("manager/release-cert.der", "rb").read()
+          cert_size, cert_sha = len(cert), hashlib.sha256(cert).hexdigest()
+          if cert[:2] != b"\x30\x82" or not (0x100 <= cert_size <= 1024):
+              sync_errs.append(f"manager/release-cert.der bukan sertifikat DER valid (size={hex(cert_size)}, CERT_MAX_LENGTH=1024)")
+          if os.path.exists("manager/dummy.keystore"):
+              sync_errs.append("manager/dummy.keystore (kunci publik) masih ada di repo")
 
           apk_sign = open("kernel/manager/apk_sign.c", encoding="utf-8").read()
-          if 'check_v2_signature(path, 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549")' not in apk_sign:
-              sync_errs.append("apk_sign.c tidak cocok 0x363/4359c171...")
+          m_rel = re.search(r'check_v2_signature\(path, (0x[0-9a-f]+), "([0-9a-f]{64})"\)', apk_sign)
+          if not m_rel or int(m_rel.group(1), 16) != cert_size or m_rel.group(2) != cert_sha:
+              sync_errs.append(f"entri pertama apk_sign.c tidak cocok release-cert.der ({hex(cert_size)}/{cert_sha[:8]}...)")
+          if DUMMY_SHA in apk_sign:
+              sync_errs.append("apk_sign.c masih mempercayai dummy.keystore publik (4359c171...)")
+          ba = open(".github/workflows/build-all.yml", encoding="utf-8").read()
+          if f'EXPECTED_HASH="{cert_sha}"' not in ba or f"expected_size = {hex(cert_size)}" not in ba or DUMMY_SHA in ba:
+              sync_errs.append("build-all.yml: konstanta verifikasi APK tidak cocok release-cert.der")
 
           kmk = open("kernel/Makefile", encoding="utf-8").read()
           m_kpkg = re.search(r"^KSU_PACKAGE_NAME := (.+)$", kmk, re.M)
@@ -219,7 +214,7 @@ jobs:
           rec(
               "3. Sinkronisasi Kernel/Manager/Keystore",
               len(sync_errs) == 0,
-              f"pkg={kpkg}, KSU_VER={kver}>={min_kver}, UAPI=v{kuapi}, cert=0x363/4359c171..., describe={gd}" + ("" if not sync_errs else f" | ERROR: {'; '.join(sync_errs)}"),
+              f"pkg={kpkg}, KSU_VER={kver}>={min_kver}, UAPI=v{kuapi}, cert={hex(cert_size)}/{cert_sha[:8]}..., describe={gd}" + ("" if not sync_errs else f" | ERROR: {'; '.join(sync_errs)}"),
           )
 
           # 4. Dry-run patch Najip 0002 + anchor SELinux timing terhadap kernel/ lokal
