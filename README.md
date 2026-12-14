@@ -11,7 +11,7 @@ Repositori mandiri terpadu untuk membangun **Kernel Xiaomi Rosemary** (Redmi Not
 - **Optimasi & keamanan 4.14**: BBR + `fq`, `vm_swappiness=100` (`0644`), zram `lz4`, tambalan CVE-2026-43499 (`rtmutex`) dan `WARN flush_work` (`blk-core`).
 - **Manager APK `arm64-v8a` non-GKI terverifikasi otomatis**: `me.weishu.kernelsu`, UAPI v7, `KSU_VERSION=32733`, tanda tangan v2-only kunci rilis privat (`0x2d9` / `d46749c91663b7fb5db873a8ef0ff791647fccffd870b436dd129f15a7f349c9`, sertifikat publik `manager/release-cert.der`) cocok langsung dengan `kernel/manager/apk_sign.c`. Kunci privatnya hanya ada di GitHub Secrets `MANAGER_KEYSTORE_B64` / `MANAGER_KEYSTORE_PASSWORD` / `MANAGER_KEY_ALIAS`; `dummy.keystore` lama (publik) tidak lagi dipercaya kernel.
 - **Pengamanan mandiri di CI**:
-  - **8/8 verifikasi kode mesin ARM64** langsung pada `Image.gz-dtb` sebelum rilis terbit.
+  - **9/9 verifikasi kode mesin ARM64** (termasuk kallsyms bersih dari nama xxKSU/SUSFS/NoMount) langsung pada `Image.gz-dtb` sebelum rilis terbit.
   - **Pemantauan pin harian** (`Pantau pin upstream`), tombol 1-klik **Naikkan pin**, **Tandai terbukti boot**, **Kembali ke titik**, **Audit & Cek Kesehatan Mandiri**, pembersih mingguan **Bersihkan**, dan cadangan otomatis **`arsip-sumber`**.
 
 ## Cara Unduh & Pasang

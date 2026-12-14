@@ -11,7 +11,7 @@ Panduan ini disusun agar semua pekerjaan rutin—memantau upstream, menaikkan pi
 | Berkas / Tombol Actions | Fungsi |
 |---|---|
 | `pins.env` | 7 baris `NAMA_PIN=<SHA 40 huruf>` yang mengunci seluruh sumber eksternal (xxKSU sendiri ada langsung di repo ini). |
-| **Bangun Kernel & Manager (All-in-One)** (`build-all.yml`) | Pipeline utama: `gerbang` cerdas -> build paralel Kernel + Manager -> 8/8 bukti biner ARM64 + verifikasi APK Sig Block 42 -> 1 rilis terpadu + banding log + `arsip-sumber`. |
+| **Bangun Kernel & Manager (All-in-One)** (`build-all.yml`) | Pipeline utama: `gerbang` cerdas -> build paralel Kernel + Manager -> 9/9 bukti biner ARM64 + verifikasi APK Sig Block 42 -> 1 rilis terpadu + banding log + `arsip-sumber`. |
 | **Pantau pin upstream** (`pin-watch.yml`) | Robot harian (08:23 WIB) yang membandingkan 7 pin eksternal + semua GitHub Actions terhadap upstream, lalu memperbarui tepat 1 Issue `Pantau pin upstream`. |
 | **Naikkan pin** (`naikkan-pin.yml`) | Tombol menaikkan 1 pin eksternal di `pins.env` dengan triase berkas sensitif + penjaga `# TAHAN`, menyegarkan Issue, dan otomatis membangun kernel baru (mewariskan APK Manager yang sudah sinkron). |
 | **Tandai terbukti boot** (`tandai-boot.yml`) | Tombol menandai rilis yang sudah diflash & boot normal sebagai `titik-YYYYMMDD-HHMMSS` (judul menjadi `TERBUKTI BOOT - build-...`, kebal dari penghapusan). |
@@ -56,7 +56,7 @@ Centang **`debug`** untuk kernel uji bug: KASAN (generic, outline) + lockdep (`P
    - **AMAN dinaikkan**: buka **Actions -> Naikkan pin -> pilih komponen -> kosongkan SHA -> centang bangun -> Run workflow**.
    - **PERLU AUDIT / ORPHAN**: baca tautan `diff:` di Issue dulu (lihat Bagian 4).
 2. **Tunggu build hijau** (~3,5–5 menit).
-   - Build kernel wajib lolos **8/8 bukti biner ARM64** pada `Image.gz-dtb`.
+   - Build kernel wajib lolos **9/9 bukti biner ARM64** pada `Image.gz-dtb`.
    - Build Manager wajib lolos verifikasi **APK Sig Block 42** (`0x2d9` / `d46749c9...`), ABI `arm64-v8a`, dan UAPI v7.
 3. **Cek bagian "Banding log dengan titik terbukti boot"** di halaman Releases:
    - **SAMA**: aman untuk diuji.

@@ -14,7 +14,7 @@
 #                       tipe SELinux native bebas deteksi timing A-B Duck
 #                       Detector + perbaikan race boot while ksu_vfs_read_hook)
 #                       + NoMount dev + nm CLI + BBR/fq + memori/CVE/blk +
-#                       verifikasi biner ARM64 (8 bukti pada Image.gz-dtb) + AK3.
+#                       verifikasi biner ARM64 (9 bukti pada Image.gz-dtb) + AK3.
 #   3. build-ksud +   : (paralel dengan build-kernel) kompilasi ksud aarch64 +
 #      build-manager +  Gradle assembleRelease + repack arm64-v8a non-GKI
 #      repack-manager   v2-only kunci rilis privat (0x2d9 / d46749c9...) + gerbang
@@ -2242,22 +2242,72 @@ jobs:
                 "\t/* We only trust the superuser with rebooting the system. */\n",
                 "kernel/reboot.c -> dispatch SUSFS_MAGIC root-only")
 
-          # Hulu >= 2157537cc memindahkan penyembunyian simbol dari filter runtime s_show()
-          # ke daftar nama persis di scripts/kallsyms.c (saat build). Daftar itu dibuat untuk
-          # KernelSU hulu (banyak simbol xxKSU lolos) dan ikut membuang add_type dari tabel
-          # kallsyms Image, padahal bukti biner ARM64 membacanya. Pakai filter runtime berbasis
-          # prefiks seperti 31004d77d; mode build-time dimatikan di link-vmlinux.sh.
+          # Hulu >= 2157537cc menyembunyikan simbol lewat daftar nama persis di scripts/kallsyms.c
+          # (saat build). Daftar itu dibuat untuk KernelSU hulu: banyak simbol xxKSU lolos dan
+          # nama generik yang bukan milik build ini ikut terbuang. Diganti daftar yang dibuat dari
+          # objek build ini sendiri (di bawah); bukti biner ARM64 membaca alamat dari System.map.
+          # Filter runtime s_show() tetap dipasang sebagai lapis kedua.
           with open("scripts/link-vmlinux.sh", encoding='utf-8', errors='surrogateescape', newline='') as f:
               lv = f.read()
           lv_blk = ('\tif [ -n "${CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS}" ]; then\n'
                     '\t\tkallsymopt="${kallsymopt} --ksu-susfs-symbol-hide"\n'
                     '\tfi\n\n')
           if lv.count(lv_blk) == 1:
-              with open("scripts/link-vmlinux.sh", 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
-                  f.write(lv.replace(lv_blk, '', 1))
-              print("[+] scripts/link-vmlinux.sh -> --ksu-susfs-symbol-hide dimatikan (pakai filter runtime)")
+              lv = lv.replace(lv_blk, '', 1)
+              print("[+] scripts/link-vmlinux.sh -> --ksu-susfs-symbol-hide hulu dimatikan")
           elif "--ksu-susfs-symbol-hide" in lv:
               sys.exit("ERROR: blok --ksu-susfs-symbol-hide di link-vmlinux.sh berubah bentuk - audit ulang")
+          # Pengganti: daftar nama persis dari objek xxKSU/SUSFS/NoMount build ini sendiri,
+          # disaring dari keluaran nm sebelum scripts/kallsyms (semua pass, daftar sama).
+          # 221 simbol KSU tanpa "ksu" di namanya (do_grant_root, add_type, ...) lolos dari
+          # filter pola; daftar persis menutup semuanya. Nama yang juga dipakai objek lain
+          # (mis. __modver_attr dari MODULE_VERSION) bukan penanda KSU: tidak dibuang, dicatat
+          # di log. Awalan susfs_/ksu_/__ksu_/xxksu_ selalu dibuang. Bukti 9/9 memeriksa hasil.
+          lv_fn_anchor = "\nkallsyms()\n{\n"
+          lv_fn = (
+              "\n# xxKSU: nama simbol xxKSU/SUSFS/NoMount yang dibuang dari tabel kallsyms.\n"
+              "xxksu_kallsyms_hide_list()\n"
+              "{\n"
+              "\tlocal objs=\"drivers/kernelsu/built-in.o fs/susfs.o fs/susfs_ksu_glue.o fs/xxksu_susfs_lifecycle.o fs/nomount/built-in.o\"\n"
+              "\tlocal o\n"
+              "\tfor o in ${objs}; do\n"
+              "\t\tif [ ! -s \"${o}\" ]; then\n"
+              "\t\t\techo >&2 \"xxksu: ${o} tidak ada - daftar sembunyi kallsyms tidak bisa dibuat\"\n"
+              "\t\t\texit 1\n"
+              "\t\tfi\n"
+              "\tdone\n"
+              "\t${NM} --defined-only ${objs} | awk 'NF == 3 && $3 !~ /^[$.]/ { print $3 }' | LC_ALL=C sort | uniq -c > .tmp_kallsyms_xxksu_own\n"
+              "\t${NM} ${1} | awk 'NF == 3 && $3 !~ /^[$.]/ { print $3 }' | LC_ALL=C sort | uniq -c > .tmp_kallsyms_xxksu_all\n"
+              "\tawk 'NR == FNR { own[$2] = $1; next }\n"
+              "\t     $2 ~ /^(susfs_|ksu_|__ksu_|xxksu_)/ { print $2; next }\n"
+              "\t     ($2 in own) && own[$2] == $1 { print $2; next }\n"
+              "\t     ($2 in own) { shared = shared \" \" $2 }\n"
+              "\t     END { if (shared != \"\") print \"xxksu: nama juga dipakai objek lain, tidak disembunyikan:\" shared > \"/dev/stderr\" }' \\\n"
+              "\t\t.tmp_kallsyms_xxksu_own .tmp_kallsyms_xxksu_all > .tmp_kallsyms_xxksu_hide\n"
+              "\tif [ \"$(wc -l < .tmp_kallsyms_xxksu_hide)\" -lt 500 ]; then\n"
+              "\t\techo >&2 \"xxksu: daftar sembunyi kallsyms hanya $(wc -l < .tmp_kallsyms_xxksu_hide) nama\"\n"
+              "\t\texit 1\n"
+              "\tfi\n"
+              "}\n"
+          )
+          lv_pipe_old = "\t${NM} -n ${1} | scripts/kallsyms ${kallsymopt} > ${afile}\n"
+          lv_pipe_new = (
+              "\tif [ -n \"${CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS}\" ]; then\n"
+              "\t\txxksu_kallsyms_hide_list ${1}\n"
+              "\t\t${NM} -n ${1} | awk 'NR == FNR { h[$1]; next } !($3 in h)' \\\n"
+              "\t\t\t.tmp_kallsyms_xxksu_hide - | scripts/kallsyms ${kallsymopt} > ${afile}\n"
+              "\telse\n"
+              "\t\t${NM} -n ${1} | scripts/kallsyms ${kallsymopt} > ${afile}\n"
+              "\tfi\n"
+          )
+          if "xxksu_kallsyms_hide_list()" not in lv:
+              for _o, _l in ((lv_fn_anchor, "kallsyms()"), (lv_pipe_old, "pipa nm | scripts/kallsyms")):
+                  if lv.count(_o) != 1:
+                      sys.exit(f"ERROR: anchor {_l} link-vmlinux.sh cocok {lv.count(_o)}x (harus 1)")
+              lv = lv.replace(lv_fn_anchor, lv_fn + lv_fn_anchor, 1).replace(lv_pipe_old, lv_pipe_new, 1)
+              print("[+] scripts/link-vmlinux.sh -> buang nama persis xxKSU/SUSFS/NoMount dari kallsyms")
+          with open("scripts/link-vmlinux.sh", 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+              f.write(lv)
           with open("kernel/kallsyms.c", encoding='utf-8', errors='surrogateescape', newline='') as f:
               ks = f.read()
           if 'susfs_starts_with(iter->name, "__ksu_")' not in ks:
@@ -3590,12 +3640,14 @@ jobs:
             echo "dtbo=$BOOT/dtbo.img" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: "Verifikasi biner ARM64 (8 bukti SELinux timing & NoMount PR #131)"
+      - name: "Verifikasi biner ARM64 (9 bukti SELinux timing, NoMount PR #131 & kallsyms bersih)"
         env:
           KIMG_PATH: ${{ steps.kimg.outputs.path }}
         run: |
           set -euo pipefail
-          python3 - "$KIMG_PATH" <<'VERIFY_ARM64_PY'
+          test -s kernel/out/System.map || { echo "ERROR: kernel/out/System.map tidak ada"; exit 1; }
+          test -s kernel/out/.tmp_kallsyms_xxksu_hide || { echo "ERROR: daftar sembunyi kallsyms tidak ada"; exit 1; }
+          python3 - "$KIMG_PATH" kernel/out/System.map kernel/out/.tmp_kallsyms_xxksu_hide <<'VERIFY_ARM64_PY'
           import re, struct, sys, zlib
 
           raw = open(sys.argv[1], "rb").read()
@@ -3697,8 +3749,30 @@ jobs:
               prev_off = r_off
           assert ksym_rela_start is not None, "kallsyms_addresses run not found"
 
-          def sym_addr(i):
+          def img_sym_addr(i):
               return struct.unpack_from("<QQQ", img, rela_start + (ksym_rela_start + i) * 24)[2]
+
+          # Simbol xxKSU/SUSFS/NoMount sengaja dibuang dari tabel kallsyms Image, jadi alamat
+          # bukti diambil dari System.map build yang sama (dicek silang dengan tabel Image).
+          img_syms, img_idx = syms, idx
+          sm = []
+          for line in open(sys.argv[2]):
+              f = line.split()
+              if len(f) >= 3:
+                  sm.append((int(f[0], 16), f[1], f[2]))
+          assert len(sm) > 50000, f"System.map terlalu pendek ({len(sm)})"
+          syms = [(t, n) for _, t, n in sm]
+          idx = {n: i for i, (_, n) in enumerate(syms)}
+
+          def sym_addr(i):
+              return sm[i][0]
+
+          for n in ("_text", "msleep", "string_to_context_struct", "security_context_to_sid_core",
+                    "simple_transaction_get", "lookup_one_len_unlocked"):
+              assert n in img_idx and n in idx, f"{n} tidak ada di kallsyms Image / System.map"
+              assert img_sym_addr(img_idx[n]) == sym_addr(idx[n]), \
+                  f"{n}: alamat kallsyms Image 0x{img_sym_addr(img_idx[n]):x} != System.map 0x{sym_addr(idx[n]):x}"
+          print(f"[OK] System.map cocok dengan kallsyms Image ({len(img_syms)} simbol Image, {len(syms)} System.map)")
 
           base_va = sym_addr(idx["_text"])
           va_to_sym = {sym_addr(i): n for i, (_, n) in enumerate(syms)}
@@ -3806,7 +3880,23 @@ jobs:
           nml_callees = [va_to_sym.get(t, hex(t)) for t in nml_bls]
           assert "lookup_one_len_unlocked" in nml_callees, f"nm_dir_lookup missing lookup_one_len_unlocked: {nml_callees}"
           print(f"[OK] 8/8 while (ksu_vfs_read_hook) loop + NoMount PR #131 (lookup_one_len_unlocked)")
-          print("SEMUA 8/8 BUKTI BINER ARM64 LOLOS 100% PADA Image.gz-dtb!")
+
+          # 9. Tabel kallsyms Image tidak memuat satu pun nama xxKSU/SUSFS/NoMount.
+          hide = [l.strip() for l in open(sys.argv[3]) if l.strip()]
+          assert len(hide) >= 500, f"daftar sembunyi kallsyms hanya {len(hide)} nama"
+          bocor = sorted(set(hide) & set(img_idx))
+          assert not bocor, f"{len(bocor)} nama tersembunyi masih ada di kallsyms Image: {bocor[:20]}"
+          for n in ("do_grant_root", "add_type", "allowed_for_su", "escape_with_root_profile",
+                    "setup_ksu_cred", "xxksu_selinux_hide_enabled", "susfs_init", "nm_dir_lookup",
+                    "nomount_init", "__initcall_kernelsu_init6"):
+              assert n in idx, f"{n} tidak ada di System.map (daftar uji basi)"
+              assert n in hide and n not in img_idx, f"{n} masih tampil di kallsyms Image"
+          # ^nm_ = NoMount (diaudit 2026-12-14: 78/78 simbol nm_* di Image milik NoMount).
+          pola = re.compile(r"ksu|susfs|kernelsu|nomount|^nm_")
+          sisa = [n for _, n in img_syms if pola.search(n) and not re.search(r"cksum|chksum|checksum", n, re.I)]
+          assert not sisa, f"nama berpola ksu/susfs/nomount masih di kallsyms Image: {sisa[:20]}"
+          print(f"[OK] 9/9 kallsyms Image bersih: {len(hide)} nama xxKSU/SUSFS/NoMount dibuang, 0 tersisa")
+          print("SEMUA 9/9 BUKTI BINER ARM64 LOLOS 100% PADA Image.gz-dtb!")
           VERIFY_ARM64_PY
 
       - name: Compile nm (NoMount userspace CLI)
@@ -3953,7 +4043,7 @@ jobs:
             echo "| SUSFS (${SUSFS_VER:-v2.4.0} ala Najip + SELinux timing native) | \`${SUSFS_SHA:-?}\` |"
             echo "| Najip lifecycle 0002 | \`${NAJIP_SHA:-?}\` |"
             echo "| NoMount (CONFIG_NOMOUNT=y + nm) | \`${NOMOUNT_SHA:-?}\` |"
-            echo "| Verifikasi ARM64 | 8/8 bukti biner \`Image.gz-dtb\` |"
+            echo "| Verifikasi ARM64 | 9/9 bukti biner \`Image.gz-dtb\` |"
             echo "| Paket | \`${ZIP:-belum terbentuk}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -4459,7 +4549,7 @@ jobs:
             printf '## Rilis Terpadu Rosemary Kernel + xxKSU Manager (`%s`)\n\n' "$TAG"
             printf 'Dibangun dari commit `%s` (satu repo terpadu `dlagia/backupxksu`).\n\n' "${GITHUB_SHA:0:9}"
             printf '| Bagian | Versi / Commit | Status |\n|---|---|---|\n'
-            printf '| **Kernel AnyKernel3** | `%s` (`4.14.186-perf`, 8/8 bukti ARM64) | %s |\n' "$ZIP" "$KERNEL_MODE"
+            printf '| **Kernel AnyKernel3** | `%s` (`4.14.186-perf`, 9/9 bukti ARM64) | %s |\n' "$ZIP" "$KERNEL_MODE"
             printf '| **Manager APK** | `%s` (`me.weishu.kernelsu`, `arm64-v8a`, v2-only `0x2d9`) | %s |\n' "$APK_NAME" "$MANAGER_MODE"
             printf '| **xxKSU** | `%s` (`KSU_VERSION=%s`, UAPI v`%s`) | pohon repo ini |\n' "$KSU_SHA" "$KSU_VER" "${KUAPI:-?}"
             printf '| **Kernel source** | `rosemary-13` @ `%s` (4.14.357 LTS OpenELA) | di-PIN |\n' "$KERNEL_SHA"
