@@ -2275,13 +2275,20 @@ jobs:
                          "setup_selinux", "track_throne", "on_post_fs_data", "try_umount", "kernelsu",
                          "__initcall__kmod_kernelsu", "apply_kernelsu", "handle_sepolicy", "getenforce",
                          "setenforce", "is_zygote")
+              # Potongan nama di tengah: nama seperti setup_ksu_cred / anon_ksu_ioctl /
+              # ksyscall_execve_ksud / __initcall_kernelsu_init6 lolos cek awalan. Substring
+              # ini nol tabrakan dengan simbol kernel asli (checksum "cksum" tak punya "_ksu_";
+              # tak ada simbol kernel memuat kernelsu/xxksu/susfs). Diaudit di Image 2026-12-14.
+              ks_sub = ("_ksu_", "_ksud", "kernelsu", "xxksu", "susfs")
               ks_show_new = ("\t} else\n\n"
                              "#ifndef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS\n"
                              "\t\tseq_printf(m, \"%pK %c %s\\n\", (void *)iter->value,\n"
                              "\t\t\t   iter->type, iter->name);\n"
                              "#else\n"
                              "\t{\n"
-                             "\t\tif (" + " ||\n\t\t\t".join('susfs_starts_with(iter->name, "%s")' % p for p in ks_pref) + ")\n"
+                             "\t\tif (" + " ||\n\t\t\t".join(
+                                 ['susfs_starts_with(iter->name, "%s")' % p for p in ks_pref] +
+                                 ['strstr(iter->name, "%s")' % p for p in ks_sub]) + ")\n"
                              "\t\t{\n"
                              "\t\t\treturn 0;\n"
                              "\t\t}\n"
