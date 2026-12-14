@@ -1066,6 +1066,29 @@ jobs:
                   s = s.replace(mon_old, mon_new, 1)
                   print("susfs.c: retry watch_one_dir + bebaskan fsnotify_group & disable static key jika gagal")
                   changed = True
+              # Hulu 9cf4a5cf8 sudah membebaskan group & mematikan static key saat gagal, tapi tanpa retry
+              # (FBE lambat: /data/media/0 belum ada saat post-fs-data -> sembunyi Android/data mati permanen).
+              mon2_old = ("\tret = watch_one_dir(&susfs_watch_dir_data_media_0);\n\n"
+                          "\tSUSFS_LOGI(\"ret: %d\\n\", ret);\n"
+                          "\tif (ret) {\n"
+                          "\t\tgrp = xchg(&susfs_fsnotify_group, NULL);\n")
+              mon2_new = ("\t{\n"
+                          "\t\tint retry;\n"
+                          "\t\tfor (retry = 0; retry < 30; retry++) {\n"
+                          "\t\t\tret = watch_one_dir(&susfs_watch_dir_data_media_0);\n"
+                          "\t\t\tif (!ret)\n"
+                          "\t\t\t\tbreak;\n"
+                          "\t\t\tmsleep(1000);\n"
+                          "\t\t}\n"
+                          "\t}\n\n"
+                          "\tSUSFS_LOGI(\"ret: %d\\n\", ret);\n"
+                          "\tif (ret) {\n"
+                          "\t\tgrp = xchg(&susfs_fsnotify_group, NULL);\n")
+              if mon2_new not in s and mon2_old in s:
+                  need(s, mon2_old, 'fs/susfs.c', 'susfs_sdcard_monitor_fn retry (bentuk hulu 9cf4a5cf8)')
+                  s = s.replace(mon2_old, mon2_new, 1)
+                  print("susfs.c: retry watch_one_dir 30x (pembersihan gagal sudah dari hulu)")
+                  changed = True
               # 1. Guard if (!inode || !inode->i_mapping) di susfs_is_inode_sus_path() (race RCU lookup_fast)
               isp_old = "\tif (!inode->i_mapping) {\n\t\tSUSFS_LOGE(\"inode->i_mapping is NULL\\n\");\n\t\treturn false;\n\t}\n\n\tif (inode->i_sb->s_magic == FUSE_SUPER_MAGIC)"
               isp_new = "\tif (!inode || !inode->i_mapping) {\n\t\tSUSFS_LOGE(\"inode || inode->i_mapping is NULL\\n\");\n\t\treturn false;\n\t}\n\n\tif (inode->i_sb->s_magic == FUSE_SUPER_MAGIC)"
@@ -1188,6 +1211,43 @@ jobs:
                       "\t\tif (entry->target_ino == target_ino &&\n"
                       "\t\t\tentry->target_dev == target_dev &&\n"
                       "\t\t\tentry->is_fuse == is_fuse)\n",
+                      # Hulu 9cf4a5cf8 sudah cek target_ino; tinggal fast-path AS_FLAGS_SUS_KSTAT & app UID.
+                      (
+                          "void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, unsigned long *out_ino) {\n"
+                          "\tstruct st_susfs_sus_kstat_hlist *entry = NULL;\n"
+                          "\tstruct fuse_inode *fi = NULL;\n"
+                          "\tunsigned long target_ino = 0;\n"
+                          "\tdev_t target_dev = 0;\n"
+                          "\tbool is_fuse = false;\n"
+                          "\n"
+                          "\tif (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {\n"
+                          "\t\tfi = get_fuse_inode(inode);\n"
+                          "\t\tif (!fi || !fi->inode.i_mapping) {\n"
+                          "\t\t\tSUSFS_LOGE(\"fi || fi->inode.i_mapping is NULL\\n\");\n"
+                          "\t\t\treturn;\n"
+                          "\t\t}\n"
+                          "\t\ttarget_ino = fi->inode.i_ino;\n"
+                          "\t\ttarget_dev = fi->inode.i_sb->s_dev;\n"
+                          "\t\tis_fuse = true;\n"
+                          "\t\tgoto out_spoof_kstat;\n"
+                          "\t}\n"
+                          "\t\n"
+                          "\tif (!inode->i_mapping) {\n"
+                          "\t\tSUSFS_LOGE(\"inode->i_mapping is NULL\\n\");\n"
+                          "\t\treturn;\n"
+                          "\t}\n"
+                          "\n"
+                          "\ttarget_ino = inode->i_ino;\n"
+                          "\ttarget_dev = inode->i_sb->s_dev;\n"
+                          "\n"
+                          "out_spoof_kstat:\n"
+                          "\trcu_read_lock();\n"
+                          "\thash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {\n"
+                          "\t\tif (entry->target_ino == target_ino &&\n"
+                          "\t\t\tentry->target_dev == target_dev &&\n"
+                          "\t\t\tentry->is_fuse == is_fuse)\n",
+                          None,
+                      ),
                   ),
                   (
                       "kstat vfs_statfs target_ino + target_dev",
@@ -1311,6 +1371,27 @@ jobs:
                       "\t\t\t\treturn -ENAMETOOLONG;\n"
                       "\t\t\t}\n"
                       "\t\t\tstrscpy(tmp_buf, entry->info.redirected_pathname, buflen);\n",
+                      # Hulu 9cf4a5cf8: target_ino dicek dan nama dipotong ke buflen (bukan -ENAMETOOLONG).
+                      (
+                          "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                          "\t\tif (entry->reversed_lookup_only &&\n"
+                          "\t\t\tentry->target_ino == inode->i_ino &&\n"
+                          "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                          "\t\t{\n"
+                          "\t\t\tSUSFS_LOGI(\"spoof path '%s' to '%s'\\n\",\n"
+                          "\t\t\t\t\tentry->info.target_pathname, entry->info.redirected_pathname);\n"
+                          "\t\t\tstrscpy(tmp_buf, entry->info.redirected_pathname,\n"
+                          "\t\t\t\t\tmin_t(size_t, buflen, SUSFS_MAX_LEN_PATHNAME));\n",
+                          "\thash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {\n"
+                          "\t\tif (entry->reversed_lookup_only &&\n"
+                          "\t\t\tentry->target_ino == inode->i_ino &&\n"
+                          "\t\t\tentry->target_dev == inode->i_sb->s_dev)\n"
+                          "\t\t{\n"
+                          "\t\t\tSUSFS_LOGI(\"spoof path '%s' to '%s'\\n\",\n"
+                          "\t\t\t\t\tentry->info.target_pathname, entry->info.redirected_pathname);\n"
+                          "\t\t\tstrscpy(tmp_buf, entry->info.redirected_pathname,\n"
+                          "\t\t\t\t\tmin_t(size_t, buflen, SUSFS_MAX_LEN_PATHNAME));\n",
+                      ),
                   ),
                   (
                       "open_redirect show_map_vma_srcu target_ino",
@@ -1329,6 +1410,7 @@ jobs:
               ]
               for lbl, old_h, new_h, *alts in hlist_fixes:
                   for o, n in ((old_h, new_h), *alts):
+                      n = n or new_h
                       if n in s:
                           break
                       if s.count(o) == 1:
@@ -1579,7 +1661,23 @@ jobs:
                   "\t\t\t\tfile = new_file;\n"
                   "\t\t\t\topened = 0;\n"
               )
-              if po_new not in s and po_upstream not in s:
+              # Hulu 9cf4a5cf8: do_last hanya menyerahkan fake_filename; path_openat mengganti
+              # struct file (fput bila sudah FILE_OPENED) lalu berjalan ulang tanpa hook.
+              po_upstream_do_last = (
+                  "\t\tif (opened & FILE_OPENED) {\n"
+                  "\t\t\tstruct file *new_file = get_empty_filp();\n"
+                  "\t\t\tif (IS_ERR(new_file)) {\n"
+                  "\t\t\t\tfput(file);\n"
+                  "\t\t\t\tputname(fake_filename);\n"
+                  "\t\t\t\treturn new_file;\n"
+                  "\t\t\t}\n"
+                  "\t\t\tnew_file->f_flags = op->open_flag;\n"
+                  "\t\t\tfput(file);\n"
+                  "\t\t\tfile = new_file;\n"
+                  "\t\t\topened = 0;\n"
+                  "\t\t}\n"
+              )
+              if po_new not in s and po_upstream not in s and po_upstream_do_last not in s:
                   need(s, po_old, 'fs/namei.c', 'path_openat OPEN_REDIRECT fresh struct file')
                   s = s.replace(po_old, po_new, 1)
                   print("namei.c: path_openat OPEN_REDIRECT melepas file lama & alokasi struct file baru")
@@ -1750,7 +1848,8 @@ jobs:
               err.append("fs/susfs.c masih ada kfree_rcu(old_bitmap, rcu) tanpa if (old_bitmap)")
           if ".free_mark = m_free," not in su:
               err.append("fs/susfs.c fsnotify_ops belum punya .free_mark = m_free")
-          if "fsnotify_put_mark(m);\n\t*out = NULL;\n" not in su:
+          if ("fsnotify_put_mark(m);\n\t*out = NULL;\n" not in su
+                  and "\tfsnotify_put_mark(m);\n\tif (ret)\n\t\treturn -EINVAL;\n\t*out = NULL;\n" not in su):
               err.append("fs/susfs.c belum melepas creation ref fsnotify_put_mark(m)")
           if "fsnotify_destroy_group(grp);" not in su:
               err.append("fs/susfs.c belum membebaskan fsnotify_group saat watch_one_dir gagal")
@@ -1760,7 +1859,7 @@ jobs:
               err.append("fs/susfs.c susfs_is_priority_uid_filtered tanpa rcu_read_lock")
           if su.count("entry->target_ino ==") < 9:
               err.append("fs/susfs.c belum cek entry->target_ino pada semua 9 hash lookup")
-          if "watch_one_dir failed after retries" not in su:
+          if "for (retry = 0; retry < 30; retry++)" not in su:
               err.append("fs/susfs.c susfs_sdcard_monitor_fn belum punya retry/disable fallback")
           nm = rd('fs/namei.c')
           if "READ_ONCE(dentry->d_inode)" not in nm:
@@ -2142,6 +2241,62 @@ jobs:
                 "#endif\n\n"
                 "\t/* We only trust the superuser with rebooting the system. */\n",
                 "kernel/reboot.c -> dispatch SUSFS_MAGIC root-only")
+
+          # Hulu >= 2157537cc memindahkan penyembunyian simbol dari filter runtime s_show()
+          # ke daftar nama persis di scripts/kallsyms.c (saat build). Daftar itu dibuat untuk
+          # KernelSU hulu (banyak simbol xxKSU lolos) dan ikut membuang add_type dari tabel
+          # kallsyms Image, padahal bukti biner ARM64 membacanya. Pakai filter runtime berbasis
+          # prefiks seperti 31004d77d; mode build-time dimatikan di link-vmlinux.sh.
+          with open("scripts/link-vmlinux.sh", encoding='utf-8', errors='surrogateescape', newline='') as f:
+              lv = f.read()
+          lv_blk = ('\tif [ -n "${CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS}" ]; then\n'
+                    '\t\tkallsymopt="${kallsymopt} --ksu-susfs-symbol-hide"\n'
+                    '\tfi\n\n')
+          if lv.count(lv_blk) == 1:
+              with open("scripts/link-vmlinux.sh", 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                  f.write(lv.replace(lv_blk, '', 1))
+              print("[+] scripts/link-vmlinux.sh -> --ksu-susfs-symbol-hide dimatikan (pakai filter runtime)")
+          elif "--ksu-susfs-symbol-hide" in lv:
+              sys.exit("ERROR: blok --ksu-susfs-symbol-hide di link-vmlinux.sh berubah bentuk - audit ulang")
+          with open("kernel/kallsyms.c", encoding='utf-8', errors='surrogateescape', newline='') as f:
+              ks = f.read()
+          if 'susfs_starts_with(iter->name, "__ksu_")' not in ks:
+              ks_inc_old = "#include <linux/compiler.h>\n\n#include <asm/sections.h>\n"
+              ks_inc_new = ("#include <linux/compiler.h>\n"
+                            "#ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS\n"
+                            "#include <linux/susfs_def.h>\n"
+                            "#endif // #ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS\n"
+                            "\n#include <asm/sections.h>\n")
+              ks_show_old = ("\t} else\n"
+                             "\t\tseq_printf(m, \"%pK %c %s\\n\", (void *)iter->value,\n"
+                             "\t\t\t   iter->type, iter->name);\n"
+                             "\treturn 0;\n")
+              ks_pref = ("ksu_", "__ksu_", "susfs_", "ksud", "is_ksu_", "is_manager_", "escape_to_",
+                         "setup_selinux", "track_throne", "on_post_fs_data", "try_umount", "kernelsu",
+                         "__initcall__kmod_kernelsu", "apply_kernelsu", "handle_sepolicy", "getenforce",
+                         "setenforce", "is_zygote")
+              ks_show_new = ("\t} else\n\n"
+                             "#ifndef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS\n"
+                             "\t\tseq_printf(m, \"%pK %c %s\\n\", (void *)iter->value,\n"
+                             "\t\t\t   iter->type, iter->name);\n"
+                             "#else\n"
+                             "\t{\n"
+                             "\t\tif (" + " ||\n\t\t\t".join('susfs_starts_with(iter->name, "%s")' % p for p in ks_pref) + ")\n"
+                             "\t\t{\n"
+                             "\t\t\treturn 0;\n"
+                             "\t\t}\n"
+                             "\t\tseq_printf(m, \"%pK %c %s\\n\", (void *)iter->value,\n"
+                             "\t\t\t   iter->type, iter->name);\n"
+                             "\t}\n"
+                             "#endif\n"
+                             "\treturn 0;\n")
+              for _o, _l in ((ks_inc_old, "include"), (ks_show_old, "s_show")):
+                  if ks.count(_o) != 1:
+                      sys.exit(f"ERROR: anchor {_l} kernel/kallsyms.c cocok {ks.count(_o)}x (harus 1)")
+              ks = ks.replace(ks_inc_old, ks_inc_new, 1).replace(ks_show_old, ks_show_new, 1)
+              with open("kernel/kallsyms.c", 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+                  f.write(ks)
+              print("[+] kernel/kallsyms.c -> filter runtime prefiks ksu/susfs di s_show()")
 
           ganti("kernel/kallsyms.c",
                 '\t\t\tsusfs_starts_with(iter->name, "__ksu_") ||\n'
