@@ -136,6 +136,13 @@ fn reset_boot_completed() -> Result<()> {
     info!("reset boot complete prop to 0");
     rp.set("sys.boot_completed", "0")
         .context("Failed to set sys.boot_completed to 0")?;
+    // Avoid running into rescue party: Android 16+ crashrecovery module and
+    // the older PackageWatchdog/RescueParty boot counter (Android 10-15).
+    for prop in ["crashrecovery.rescue_boot_count", "sys.rescue_boot_count"] {
+        info!("reset {prop} to 0");
+        rp.set(prop, "0")
+            .with_context(|| format!("Failed to set {prop} to 0"))?;
+    }
     Ok(())
 }
 
