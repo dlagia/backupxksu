@@ -26,7 +26,7 @@ Panduan ini disusun agar semua pekerjaan rutin—memantau upstream, menaikkan pi
 | `KERNEL_PIN` | `dlagia/android_kernel_xiaomi_rosemary` | `rosemary-13` |
 | `SUSFS_PIN` | `JackA1ltman/NonGKI_Kernel_Build_2nd` | `mainline` |
 | `NAJIP_PIN` | `Najip/KernelSU_SUSFS_Samsung_SM-A325X` | `main` (`# TAHAN NAJIP_PIN SELALU` di `d1c4cca96` — repo Samsung SM-A325X, bukan untuk Redmi Note 10S rosemary MIUI 14.0.11 kernel 4.14) |
-| `NOMOUNT_PIN` | `maxsteeel/nomount` | `dev` |
+| `NOMOUNT_PIN` | `maxsteeel/nomount` | `master` |
 | `NOMOUNT_LOADER_PIN` | `maxsteeel/nomount` | `master` |
 | `CLANG_PIN` | `kdrag0n/proton-clang` | `master` |
 | `AK3_PIN` | `vlxlxlv/AnyKernel3` | `mt6781` |

@@ -13,7 +13,7 @@
 #                       lifecycle 0002 + perbaikan TIF_PROC_UMOUNTED + filter
 #                       tipe SELinux native bebas deteksi timing A-B Duck
 #                       Detector + perbaikan race boot while ksu_vfs_read_hook)
-#                       + NoMount dev + nm CLI + BBR/fq + memori/CVE/blk +
+#                       + NoMount master + nm CLI + BBR/fq + memori/CVE/blk +
 #                       verifikasi biner ARM64 (9 bukti pada Image.gz-dtb) + AK3.
 #   3. build-ksud +   : (paralel dengan build-kernel) kompilasi ksud aarch64 +
 #      build-manager +  Gradle assembleRelease + repack arm64-v8a non-GKI
@@ -2983,25 +2983,29 @@ jobs:
           test "$N_CLEAR" -ge 1 || { echo "ERROR: clear_state tidak melepas rule dari children"; exit 1; }
           echo "OK: clear_state melepas rule dari children"
 
-          # Penjaga + tambal NoMount pada pin dev:
-          #   - c803cbf0a (PR #133, fix #132: parent native di-pin dengan struct path) dan
-          #     e8af5331e/150b7ea1f (cache r_file dihapus) wajib sudah ada di hulu, agar
-          #     pin tidak pernah mundur ke bentuk lama yang dulu di-backport di sini.
+          # Backport + tambal NoMount. Pin = maxsteeel/nomount master (rilis v2.3.1, 6849f00a3),
+          # yang tertinggal dari dev; tiap tambalan dilewati otomatis bila hulu sudah memuatnya:
+          #   - 2e696f6 (PR #130) tolak rename target sebelum rebind, dan 5f33211ea (PR #131)
+          #     lookup dir backing lewat proxy lookup_one_len_unlocked (bukti biner 8/9).
+          #   - c803cbf0a (PR #133, fix #132) parent native di-pin memakai struct path
+          #     (dentry + mnt), mencegah panic shutdown saat rule whiteout di
+          #     /storage/emulated/0 (FUSE).
+          #   - e8af5331e nm_open tidak memakai r_file cache bila inode backing sudah hilang.
+          # Penjaga + tambal bentuk dev (berlaku bila master menyusul dev):
           #   - nm_refresh_binding(): hulu memanggil path_get(path) (dentry + vfsmount)
           #     tetapi hanya dput(old) saat cmpxchg sukses -> satu ref vfsmount bocor per
           #     rebind. Yang diganti hanya dentry (mnt tetap), jadi cukup dget/dput.
-          #     Dilewati otomatis bila hulu sudah memperbaikinya.
           #   - nm_can_read_direct() (5da751041): tmpfs ikut jalur baca langsung, yaitu
           #     generic_file_read_iter() di mapping shmem bersama. shmem_aops 4.14 tanpa
           #     .readpage: hole -> panggil readpage NULL (Oops), halaman ter-swap ke zram
           #     -> loop -EEXIST di find_page. tmpfs hanya lewat jalur langsung bila
           #     mappingnya punya .readpage (tmpfs berbasis ramfs); selain itu dentry_open
-          #     -> shmem_file_read_iter. Dilewati otomatis bila hulu berubah.
+          #     -> shmem_file_read_iter.
           #   - nm_add_rule_locked() (588906ee0): node anchor yang baru diberi rule lalu
           #     gagal di nm_generate_virtual_topology() bisa sudah ter-inject ke parent
           #     virtual sementara yang kemudian di-retire; node->parent basi itu tidak
           #     dilepas, sehingga saat dipasang ulang ref parent lama bocor. Lepas di jalur
-          #     gagal. Dilewati otomatis bila hulu sudah menanganinya.
+          #     gagal.
           #   - nm_emit_virtual_children() (e9441a1): cur_frag anak sesudah anak pertama
           #     diambil dari next_frag yang di-nol tiap putaran, jadi posisi getdents
           #     yang disimpan saat buffer penuh kehilangan frag (entri lompat/ganda bila
@@ -3022,13 +3026,121 @@ jobs:
               with open(p) as f:
                   return f.read()
 
-          hdr = baca("fs/nomount/nomount.h")
-          src = baca("fs/nomount/nomount.c")
+          def tambal(path, label, sudah, hunks):
+              s = baca(path)
+              if sudah:
+                  print(f"OK: {label} sudah ada di hulu")
+                  return
+              for lama, baru in hunks:
+                  if s.count(lama) != 1:
+                      sys.exit(f"ERROR: backport {label}: anchor ketemu {s.count(lama)} kali di {path}")
+                  s = s.replace(lama, baru, 1)
+              with open(path, "w") as f:
+                  f.write(s)
+              print(f"Ditambal: {label} ({path})")
+
+          H, C = "fs/nomount/nomount.h", "fs/nomount/nomount.c"
+          tambal(C, "2e696f6 PR #130 rename target ditolak sebelum rebind",
+                 "    if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }\n"
+                 "    if (rule_info->r_path.dentry) {\n" in baca(C), [
+              ("    if (rule_info->r_path.dentry) {\n"
+               "        int err = nm_rebind_path(rule_info);\n"
+               "        if (err) goto negative_dentry;\n"
+               "    }\n"
+               "\n"
+               "    if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;\n"
+               "    if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }\n"
+               "\n",
+               "    if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;\n"
+               "    if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }\n"
+               "    if (rule_info->r_path.dentry) {\n"
+               "        int err = nm_rebind_path(rule_info);\n"
+               "        if (err) goto negative_dentry;\n"
+               "    }\n"
+               "\n"),
+          ])
+          pr131 = "nm_dir_lookup_tolerates_cross_sb" not in baca(H) + baca(C)
+          tambal(H, "5f33211ea PR #131 lookup dir backing lewat proxy", pr131, [
+              ("static bool nm_dir_lookup_tolerates_cross_sb(struct super_block *sb)\n"
+               "{\n"
+               "    switch (sb->s_magic) {\n"
+               "    case F2FS_SUPER_MAGIC:\n"
+               "    case EXT4_SUPER_MAGIC:\n"
+               "#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64\n"
+               "    case EROFS_SUPER_MAGIC_V1:\n"
+               "#endif\n"
+               "    case SQUASHFS_MAGIC:\n"
+               "        return true;\n"
+               "    default:\n"
+               "        return false;\n"
+               "    }\n"
+               "}\n"
+               "\n", ""),
+          ])
+          tambal(C, "5f33211ea PR #131 lookup dir backing lewat proxy", pr131, [
+              ("    struct inode *r_dir;\n"
+               "    struct dentry *res;\n"
+               "    uid_t fsuid;\n"
+               "    bool uid_blocked, found = false, has_leaf = false;\n",
+               "    struct inode *r_dir;\n"
+               "    uid_t fsuid;\n"
+               "    bool uid_blocked, found = false;\n"),
+              ("    struct nm_leaf *leaf = nm_find_leaf_in_dir(READ_ONCE(info->dir_node), dentry->d_name.name, dentry->d_name.len);\n"
+               "    has_leaf = leaf != NULL;\n",
+               "    struct nm_leaf *leaf = nm_find_leaf_in_dir(READ_ONCE(info->dir_node), dentry->d_name.name, dentry->d_name.len);\n"),
+              ("    r_dir = d_backing_inode(info->r_path.dentry);\n"
+               "\n"
+               "    if (r_dir->i_sb != dir->i_sb && !nm_dir_lookup_tolerates_cross_sb(r_dir->i_sb)) {\n",
+               "    r_dir = d_backing_inode(info->r_path.dentry);\n"
+               "    if (!r_dir->i_op || !r_dir->i_op->lookup) return ERR_PTR(-EOPNOTSUPP);\n"
+               "    {\n"),
+              ("    if (r_dir->i_op->lookup) {\n"
+               "        res = r_dir->i_op->lookup(r_dir, dentry, flags);\n"
+               "        if (!IS_ERR(res ? res : dentry) && has_leaf && !nm_is_pseudo_fs(r_dir->i_sb))\n"
+               "            nm_hijack_dentry_ops(dir, res ? res : dentry, false);\n"
+               "        return res;\n"
+               "    }\n"
+               "    return ERR_PTR(-EOPNOTSUPP);\n"
+               "\n", ""),
+          ])
+          tambal(H, "c803cbf0a pinned_path", "struct path pinned_path;" in baca(H), [
+              ("    struct dentry *pinned_dentry;\n", "    struct path pinned_path;\n"),
+          ])
+          tambal(C, "c803cbf0a pinned_path", "pinned_dentry" not in baca(C), [
+              ("    if (dir->pinned_dentry) dput(dir->pinned_dentry);\n"
+               "    kfree(rcu_dereference_raw(dir->children));\n",
+               "    kfree(rcu_dereference_raw(dir->children));\n"),
+              ("        if (dir_node->pinned_dentry) {\n"
+               "            struct dentry *pinned = dir_node->pinned_dentry;\n"
+               "            dir_node->pinned_dentry = NULL;\n"
+               "            dput(pinned);\n"
+               "        }\n",
+               "        if (dir_node->pinned_path.dentry) {\n"
+               "            struct path pinned = dir_node->pinned_path;\n"
+               "\n"
+               "            dir_node->pinned_path = (struct path){ .mnt = NULL, .dentry = NULL };\n"
+               "            path_put(&pinned);\n"
+               "        }\n"),
+              ("                if (!virtual && !dir->owner && !dir->pinned_dentry) dir->pinned_dentry = dget(path.dentry);\n",
+               "                if (!virtual && !dir->owner && !dir->pinned_path.dentry) {\n"
+               "                    dir->pinned_path = path;\n"
+               "                    path_get(&dir->pinned_path);\n"
+               "                }\n"),
+          ])
+          # 150b7ea1f (dev) menghapus cache r_file seluruhnya = superset e8af5331e.
+          tambal(C, "e8af5331e nm_open backing hilang",
+                 "info->r_file" not in baca(C)
+                 or "real_file->f_cred == file->f_cred && !nm_backing_gone(info->r_path.dentry)) {" in baca(C), [
+              ("real_file->f_cred == file->f_cred) {\n",
+               "real_file->f_cred == file->f_cred && !nm_backing_gone(info->r_path.dentry)) {\n"),
+          ])
+
+          hdr = baca(H)
+          src = baca(C)
           if "struct path pinned_path;" not in hdr or "pinned_dentry" in hdr + src:
-              sys.exit("ERROR: NoMount belum memuat c803cbf0a (pinned_path) - pin mundur?")
-          if "struct file *r_file;" in hdr:
-              sys.exit("ERROR: NoMount masih memakai cache r_file - pin mundur?")
-          print("OK: c803cbf0a pinned_path ada & cache r_file sudah dihapus di hulu")
+              sys.exit("ERROR: sisa pinned_dentry / pinned_path hilang sesudah backport c803cbf0a")
+          if "nm_dir_lookup_tolerates_cross_sb" in hdr + src:
+              sys.exit("ERROR: sisa nm_dir_lookup_tolerates_cross_sb sesudah backport PR #131")
 
           i = src.find("static void nm_refresh_binding(struct inode *inode, const struct path *path)\n{")
           if i < 0:
@@ -3131,6 +3243,8 @@ jobs:
           j = src.find("\n}\n", i) if i >= 0 else -1
           if i < 0 or j < 0:
               print("OK: nm_hijacked_iterate_dir() berubah bentuk di hulu - cek opaque tidak disentuh")
+          elif "NM_FLAG_OPAQUE" not in src[i:j]:
+              print("OK: nm_hijacked_iterate_dir() tanpa cek opaque (dir_node dipegang ref)")
           elif op_baru in src[i:j]:
               print("OK: cek opaque nm_hijacked_iterate_dir() sudah di bawah RCU")
           elif src[i:j].count(op_lama) == 1:

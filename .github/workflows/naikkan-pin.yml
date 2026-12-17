@@ -69,7 +69,7 @@ jobs:
             'source kernel')   BARIS='KERNEL_PIN;dlagia/android_kernel_xiaomi_rosemary;rosemary-13;.' ;;
             'SUSFS')           BARIS='SUSFS_PIN;JackA1ltman/NonGKI_Kernel_Build_2nd;mainline;^Patches/Patch/susfs_patch_to_4\.14\.patch$' ;;
             'Najip lifecycle') BARIS='NAJIP_PIN;Najip/KernelSU_SUSFS_Samsung_SM-A325X;main;^patches/kernelsu/0002-susfs-lifecycle-calls\.patch$' ;;
-            'NoMount driver')  BARIS='NOMOUNT_PIN;maxsteeel/nomount;dev;^(kernel/src/|userspace/src/)' ;;
+            'NoMount driver')  BARIS='NOMOUNT_PIN;maxsteeel/nomount;master;^(kernel/src/|userspace/src/)' ;;
             'NoMount loader')  BARIS='NOMOUNT_LOADER_PIN;maxsteeel/nomount;master;^kernel/setup\.sh' ;;
             'proton-clang')    BARIS='CLANG_PIN;kdrag0n/proton-clang;master;.' ;;
             'AnyKernel3')      BARIS='AK3_PIN;vlxlxlv/AnyKernel3;mt6781;^(tools/|META-INF/|ramdisk/)' ;;

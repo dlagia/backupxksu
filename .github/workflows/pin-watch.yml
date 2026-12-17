@@ -51,7 +51,7 @@ jobs:
           ^KERNEL_PIN=[0-9a-f]{40};dlagia/android_kernel_xiaomi_rosemary;rosemary-13;.;source kernel
           ^SUSFS_PIN=[0-9a-f]{40};JackA1ltman/NonGKI_Kernel_Build_2nd;mainline;^Patches/Patch/susfs_patch_to_4\.14\.patch$;SUSFS
           ^NAJIP_PIN=[0-9a-f]{40};Najip/KernelSU_SUSFS_Samsung_SM-A325X;main;^patches/kernelsu/0002-susfs-lifecycle-calls\.patch$;Najip lifecycle
-          ^NOMOUNT_PIN=[0-9a-f]{40};maxsteeel/nomount;dev;^(kernel/src/|userspace/src/);NoMount driver
+          ^NOMOUNT_PIN=[0-9a-f]{40};maxsteeel/nomount;master;^(kernel/src/|userspace/src/);NoMount driver
           ^NOMOUNT_LOADER_PIN=[0-9a-f]{40};maxsteeel/nomount;master;^kernel/setup\.sh;NoMount loader
           ^CLANG_PIN=[0-9a-f]{40};kdrag0n/proton-clang;master;.;proton-clang
           ^AK3_PIN=[0-9a-f]{40};vlxlxlv/AnyKernel3;mt6781;^(tools/|META-INF/|ramdisk/);AnyKernel3
