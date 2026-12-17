@@ -2991,6 +2991,8 @@ jobs:
           #     (dentry + mnt), mencegah panic shutdown saat rule whiteout di
           #     /storage/emulated/0 (FUSE).
           #   - e8af5331e nm_open tidak memakai r_file cache bila inode backing sudah hilang.
+          #   - ba8e1db rebind rule yang backing-nya diganti (dentry negatif), dan
+          #     nm_rebind_path() menyalin d_name di bawah RCU (bukan pointer mentah).
           # Penjaga + tambal bentuk dev (berlaku bila master menyusul dev):
           #   - nm_refresh_binding(): hulu memanggil path_get(path) (dentry + vfsmount)
           #     tetapi hanya dput(old) saat cmpxchg sukses -> satu ref vfsmount bocor per
@@ -3133,6 +3135,64 @@ jobs:
                  or "real_file->f_cred == file->f_cred && !nm_backing_gone(info->r_path.dentry)) {" in baca(C), [
               ("real_file->f_cred == file->f_cred) {\n",
                "real_file->f_cred == file->f_cred && !nm_backing_gone(info->r_path.dentry)) {\n"),
+          ])
+          # ba8e1db (dev): pin rule sering jadi satu-satunya ref, jadi unlink+create
+          # (update file modul, sed -i) membuat dentry backing negatif; master lalu
+          # -ENOENT selamanya. Mode diambil dari flag rule. nm_refresh_binding() dari
+          # commit yang sama tidak dibawa: mati (dev 59bbad9), inode cache dicocokkan
+          # lewat r_path sehingga rebind selalu memberi inode baru.
+          tambal(C, "ba8e1db rebind backing yang diganti",
+                 "else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;" in baca(C), [
+              ("    struct dentry *parent, *new;\n"
+               "    const char *name;\n",
+               "    struct dentry *parent, *new;\n"
+               "    umode_t mode;\n"
+               "    const char *name;\n"),
+              ("    if (!old_inode) return -ENOENT;\n"
+               "    if (!nm_backing_gone(dentry)) return 0;\n"
+               "\n",
+               "    if (!nm_backing_gone(dentry)) return 0;\n"
+               "\n"
+               "    if (old_inode) mode = old_inode->i_mode & S_IFMT;\n"
+               "    else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;\n"
+               "    else if (rule_info->flags & NM_FLAG_IS_DIR) mode = S_IFDIR;\n"
+               "    else mode = S_IFREG;\n"
+               "\n"),
+              ("    new = nm_lookup_one_len_unlocked(name, parent, len);\n"
+               "    dput(parent);\n",
+               "    if (!d_backing_inode(parent)) {\n"
+               "        dput(parent);\n"
+               "        return -ENOENT;\n"
+               "    }\n"
+               "\n"
+               "    new = nm_lookup_one_len_unlocked(name, parent, len);\n"
+               "    dput(parent);\n"),
+              ("((new_inode->i_mode ^ old_inode->i_mode) & S_IFMT)) {\n",
+               "((new_inode->i_mode ^ mode) & S_IFMT)) {\n"),
+          ])
+          # nm_rebind_path(): pointer d_name.name dipakai sesudah loop seqcount, di luar
+          # RCU. d_move() dapat mengganti nama eksternal dan membebaskannya lewat RCU
+          # (UAF). Salin nama di bawah rcu_read_lock() dan divalidasi seqcount yang sama.
+          tambal(C, "nm_rebind_path salin d_name di bawah RCU",
+                 "char name[NAME_MAX + 1];" in baca(C), [
+              ("    const char *name;\n"
+               "    unsigned seq;\n"
+               "    u16 len;\n",
+               "    char name[NAME_MAX + 1];\n"
+               "    unsigned seq;\n"
+               "    u16 len;\n"),
+              ("        seq = raw_seqcount_begin(&dentry->d_seq);\n"
+               "        parent = dget_parent(dentry);\n"
+               "        name = dentry->d_name.name;\n"
+               "        len = dentry->d_name.len;\n"
+               "        if (!read_seqcount_retry(&dentry->d_seq, seq)) break;\n",
+               "        rcu_read_lock();\n"
+               "        seq = raw_seqcount_begin(&dentry->d_seq);\n"
+               "        parent = dget_parent(dentry);\n"
+               "        len = min_t(u32, READ_ONCE(dentry->d_name.len), NAME_MAX);\n"
+               "        memcpy(name, READ_ONCE(dentry->d_name.name), len);\n"
+               "        rcu_read_unlock();\n"
+               "        if (!read_seqcount_retry(&dentry->d_seq, seq)) break;\n"),
           ])
 
           hdr = baca(H)
