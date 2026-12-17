@@ -463,7 +463,8 @@ install_module() {
     rm -rf $NVBASE/modules/$MODID/disable 2>/dev/null
     # Replace module.prop atomically, a crash mid-copy must not leave it empty
     cp -af "$MODPATH/module.prop" "$NVBASE/modules/$MODID/.module.prop.tmp" &&
-      mv -f "$NVBASE/modules/$MODID/.module.prop.tmp" "$NVBASE/modules/$MODID/module.prop"
+      mv -f "$NVBASE/modules/$MODID/.module.prop.tmp" "$NVBASE/modules/$MODID/module.prop" ||
+      rm -f "$NVBASE/modules/$MODID/.module.prop.tmp"
 
     # Tell ksud to apply the module right away
     if [ "$MODULE_HOT_INSTALL_REQUEST" = "true" ]; then

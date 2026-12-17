@@ -54,13 +54,22 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
     tmp_name.push(file_name);
     tmp_name.push(".tmp");
     let tmp = dst.with_file_name(tmp_name);
-    copy(src, &tmp)
-        .with_context(|| format!("Failed to copy {} -> {}", src.display(), tmp.display()))?;
-    File::open(&tmp)
-        .and_then(|f| f.sync_all())
-        .with_context(|| format!("Failed to sync {}", tmp.display()))?;
-    rename(&tmp, dst)
-        .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), dst.display()))?;
+    let staged = copy(src, &tmp)
+        .with_context(|| format!("Failed to copy {} -> {}", src.display(), tmp.display()))
+        .and_then(|_| {
+            File::open(&tmp)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("Failed to sync {}", tmp.display()))
+        })
+        .and_then(|()| {
+            rename(&tmp, dst)
+                .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), dst.display()))
+        });
+    if staged.is_err() {
+        // do not leave a half-written temp file next to the live module.prop
+        std::fs::remove_file(&tmp).ok();
+    }
+    staged?;
     if let Some(parent) = dst.parent() {
         File::open(parent).and_then(|f| f.sync_all()).ok();
     }

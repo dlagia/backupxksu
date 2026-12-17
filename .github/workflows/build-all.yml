@@ -3127,7 +3127,7 @@ jobs:
                "                    path_get(&dir->pinned_path);\n"
                "                }\n"),
           ])
-          # 150b7ea1f (dev) menghapus cache r_file seluruhnya = superset e8af5331e.
+          # 2b5911c6e (dev) menghapus cache r_file seluruhnya = superset e8af5331e.
           tambal(C, "e8af5331e nm_open backing hilang",
                  "info->r_file" not in baca(C)
                  or "real_file->f_cred == file->f_cred && !nm_backing_gone(info->r_path.dentry)) {" in baca(C), [
@@ -4020,6 +4020,42 @@ jobs:
           test -d "$NM_SRC"
           mkdir -p nm-src
           cp "$NM_SRC/nm.c" "$NM_SRC/nm.h" nm-src/
+          # Backport de16944 (dev): loop symlink di modul (ELOOP dari stat/fstatat
+          # atau cek leluhur nm_walk_module) dilewati + diperingatkan, bukan
+          # menggagalkan seluruh pemindaian modul. Lewati bila hulu sudah memuatnya.
+          python3 - nm-src/nm.h <<'NM_ELOOP_PY'
+          import sys
+          p = sys.argv[1]
+          src = open(p, encoding="utf-8").read()
+          if "nm_warn_loop" in src:
+              print("OK: nm.h sudah memuat penanganan ELOOP (de16944)")
+              sys.exit(0)
+          hunks = [
+              ("static int nm_flush_rules(struct nm_payload *p) {\n",
+               "static noinline void nm_warn_loop(const char *path) {\n"
+               "    static const char prefix[] = \"nm: skipping symlink loop: \";\n"
+               "    write_strn(STDERR_FILENO, prefix, sizeof(prefix) - 1);\n"
+               "    write_strn(STDERR_FILENO, path, strlen(path));\n"
+               "    write_strn(STDERR_FILENO, \"\\n\", 1);\n"
+               "}\n\n"
+               "static int nm_flush_rules(struct nm_payload *p) {\n"),
+              ("    if (stat(path, &st)) return errno == ENOENT || errno == ENOTDIR ? 0 : -errno;\n",
+               "    if (stat(path, &st)) return errno == ENOENT || errno == ENOTDIR || errno == ELOOP ? 0 : -errno;\n"),
+              ("        rc = nm_walk_module(ctx, dirfd(d), e->d_name, e->d_type, &here);\n",
+               "        rc = nm_walk_module(ctx, dirfd(d), e->d_name, e->d_type, &here);\n"
+               "        if (rc == -ELOOP) {\n"
+               "            nm_warn_loop(ctx->path);\n"
+               "            rc = 0;\n"
+               "        }\n"),
+          ]
+          for old, new in hunks:
+              n = src.count(old)
+              if n != 1:
+                  sys.exit(f"ERROR: anchor ELOOP nm.h ketemu {n} kali - audit ulang:\n{old}")
+              src = src.replace(old, new)
+          open(p, "w", encoding="utf-8").write(src)
+          print("Ditambal: nm.h melewati loop symlink saat pindai modul (de16944)")
+          NM_ELOOP_PY
           if grep -qF '.global _start' nm-src/nm.h; then
             NM_FLAGS="-nostdlib -static -Os -fno-builtin -Wl,-e,_start"
           elif grep -qE '^int main\(' nm-src/nm.c; then
