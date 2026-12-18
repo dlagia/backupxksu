@@ -2262,7 +2262,8 @@ jobs:
           # 221 simbol KSU tanpa "ksu" di namanya (do_grant_root, add_type, ...) lolos dari
           # filter pola; daftar persis menutup semuanya. Nama yang juga dipakai objek lain
           # (mis. __modver_attr dari MODULE_VERSION) bukan penanda KSU: tidak dibuang, dicatat
-          # di log. Awalan susfs_/ksu_/__ksu_/xxksu_ selalu dibuang. Bukti 9/9 memeriksa hasil.
+          # di log. Awalan susfs_/ksu_/__ksu_/xxksu_ dan nomount_ (kait di fs/dcache.c) selalu dibuang.
+          # Bukti 9/9 memeriksa hasil.
           lv_fn_anchor = "\nkallsyms()\n{\n"
           lv_fn = (
               "\n# xxKSU: nama simbol xxKSU/SUSFS/NoMount yang dibuang dari tabel kallsyms.\n"
@@ -2279,7 +2280,7 @@ jobs:
               "\t${NM} --defined-only ${objs} | awk 'NF == 3 && $3 !~ /^[$.]/ { print $3 }' | LC_ALL=C sort | uniq -c > .tmp_kallsyms_xxksu_own\n"
               "\t${NM} ${1} | awk 'NF == 3 && $3 !~ /^[$.]/ { print $3 }' | LC_ALL=C sort | uniq -c > .tmp_kallsyms_xxksu_all\n"
               "\tawk 'NR == FNR { own[$2] = $1; next }\n"
-              "\t     $2 ~ /^(susfs_|ksu_|__ksu_|xxksu_)/ { print $2; next }\n"
+              "\t     $2 ~ /^(susfs_|ksu_|__ksu_|xxksu_|nomount_)/ { print $2; next }\n"
               "\t     ($2 in own) && own[$2] == $1 { print $2; next }\n"
               "\t     ($2 in own) { shared = shared \" \" $2 }\n"
               "\t     END { if (shared != \"\") print \"xxksu: nama juga dipakai objek lain, tidak disembunyikan:\" shared > \"/dev/stderr\" }' \\\n"
@@ -2983,198 +2984,165 @@ jobs:
           test "$N_CLEAR" -ge 1 || { echo "ERROR: clear_state tidak melepas rule dari children"; exit 1; }
           echo "OK: clear_state melepas rule dari children"
 
-          # Backport + tambal NoMount. Pin = maxsteeel/nomount master (rilis v2.3.1, 6849f00a3),
-          # yang tertinggal dari dev; tiap tambalan dilewati otomatis bila hulu sudah memuatnya:
-          #   - 2e696f6 (PR #130) tolak rename target sebelum rebind, dan 5f33211ea (PR #131)
-          #     lookup dir backing lewat proxy lookup_one_len_unlocked (bukti biner 8/9).
-          #   - c803cbf0a (PR #133, fix #132) parent native di-pin memakai struct path
-          #     (dentry + mnt), mencegah panic shutdown saat rule whiteout di
-          #     /storage/emulated/0 (FUSE).
-          #   - e8af5331e nm_open tidak memakai r_file cache bila inode backing sudah hilang.
-          #   - ba8e1db rebind rule yang backing-nya diganti (dentry negatif), dan
-          #     nm_rebind_path() menyalin d_name di bawah RCU (bukan pointer mentah).
-          # Penjaga + tambal bentuk dev (berlaku bila master menyusul dev):
-          #   - nm_refresh_binding(): hulu memanggil path_get(path) (dentry + vfsmount)
-          #     tetapi hanya dput(old) saat cmpxchg sukses -> satu ref vfsmount bocor per
-          #     rebind. Yang diganti hanya dentry (mnt tetap), jadi cukup dget/dput.
-          #   - nm_can_read_direct() (5da751041): tmpfs ikut jalur baca langsung, yaitu
-          #     generic_file_read_iter() di mapping shmem bersama. shmem_aops 4.14 tanpa
-          #     .readpage: hole -> panggil readpage NULL (Oops), halaman ter-swap ke zram
-          #     -> loop -EEXIST di find_page. tmpfs hanya lewat jalur langsung bila
-          #     mappingnya punya .readpage (tmpfs berbasis ramfs); selain itu dentry_open
-          #     -> shmem_file_read_iter.
-          #   - nm_add_rule_locked() (588906ee0): node anchor yang baru diberi rule lalu
-          #     gagal di nm_generate_virtual_topology() bisa sudah ter-inject ke parent
-          #     virtual sementara yang kemudian di-retire; node->parent basi itu tidak
-          #     dilepas, sehingga saat dipasang ulang ref parent lama bocor. Lepas di jalur
-          #     gagal.
-          #   - nm_emit_virtual_children() (e9441a1): cur_frag anak sesudah anak pertama
-          #     diambil dari next_frag yang di-nol tiap putaran, jadi posisi getdents
-          #     yang disimpan saat buffer penuh kehilangan frag (entri lompat/ganda bila
-          #     rule berubah di antara dua getdents). d_type kini dari rule->d_type,
-          #     sedangkan rule parent virtual tidak punya d_type -> DT_UNKNOWN (dulu
-          #     DT_DIR). Keduanya dikembalikan ke perilaku lama.
-          #   - needs_proxy_count (19448cf) bertipe u8: >255 anak whiteout/dir dalam
-          #     satu direktori membungkus ke 0 lalu jalur cepat melewati proxy (berkas
-          #     yang di-whiteout muncul lagi). Disamakan dengan readdir_count (int).
-          #   - nm_hijacked_iterate_dir(): cek opaque memanggil nm_select_rule() sesudah
-          #     rcu_read_unlock() dan tanpa nm_mutex, padahal array rule di-retire lewat
-          #     RCU saat rule berganti -> rule->flags bisa dibaca dari memori yang sudah
-          #     dibebaskan. Cek itu dibungkus rcu_read_lock(); bentuk lain = audit ulang.
+          # Tambalan NoMount di atas master v2.4.0 (950d2ca61). Tiap tambalan dilewati bila
+          # hulu sudah memuatnya; anchor yang berubah menghentikan build (audit ulang).
+          #   - readdir: ref dir_node dan cek opaque di bawah RCU (UAF saat rule berganti);
+          #     selalu lewat proxy, karena jalur cepat needs_proxy_count == 0 menampilkan
+          #     berkas biasa yang ditimpa rule dua kali; frag getdents dan d_type anak virtual.
+          #   - d_type rule dipakai sebagai jenis, bukan inode backing yang bisa sudah hilang.
+          #   - shmem_aops 4.14 tanpa .readpage: tmpfs tidak boleh lewat jalur baca langsung.
+          #   - i_link pinjaman di-NULL-kan: shmem/debugfs 4.14 akan kfree() (double free).
+          #   - kernfs (s_op tidak bisa dibajak): info inode virtual dilepas lewat d_iput,
+          #     kalau tidak bocor dan kernfs_evict_inode() salah membaca i_private.
+          #   - nm_cached_inode_test() dan salinan d_name di nm_rebind_path() di bawah RCU.
+          #   - nm_rebind_path() tidak pernah menunggu kunci direktori (trylock, lalu dcache):
+          #     open(O_CREAT) sudah memegang satu kunci, jadi lookup biasa deadlock saat
+          #     target rule di direktori yang sama sudah dihapus.
+          #   - membuat berkas/direktori atau rename ke nama yang tertutup rule dijawab EEXIST:
+          #     ext4 bisa menulis entri kedua dengan nama sama di samping berkas aslinya.
+          #   - rename/link yang menyentuh inode virtual dijawab EPERM di fs/namei.c: hulu hanya
+          #     memeriksanya bila direktori asal/tujuan punya rule, jadi ext4/f2fs bisa menulis
+          #     entri ke inode virtual. Diperiksa sebelum lock_rename(), sebab lookup di
+          #     direktori virtual mengunci direktori backing-nya (deadlock bila itu sisi lainnya).
+          #   - F2FS_IOC_MOVE_RANGE dan EXT4_IOC_MOVE_EXT menolak fd tujuan virtual: f2fs memakai
+          #     nomor inode palsunya dan menandai filesystem perlu fsck.
+          #   - pencarian nomor inode (fs/inode.c) melewati inode virtual: nomornya sama dengan
+          #     inode asli, jadi tabrakan hash membuat berkas rule tampil sebagai berkas asli.
+          #   - nm_add_rule_locked() gagal: ref node->parent basi dilepas (kebocoran).
+          #   - lseek: SEEK_CUR memakai posisi berkas virtual (regresi v2.4.0).
+          #   - setattr: ATTR_FILE dibuang, fuse akan salah membaca private_data berkas virtual.
+          #   - tmpfs/ramfs/debugfs (simple_lookup): dcache adalah satu-satunya direktori.
+          #     Entri asli yang tertutup rule ditandai, lalu dikembalikan saat rule hilang
+          #     atau uid-nya tidak kena rule. Tanpa ini berkas asli lenyap permanen dan
+          #     inode-nya bocor.
+          #   - revalidate dipasang sebelum dentry terbit: tanpa ini uid lain sempat membuka
+          #     berkas rule yang bukan untuknya (atau melihat berkas asli) saat lookup balapan.
+          #     ext4/f2fs/sdcardfs memasang d_op sendiri di dalam lookup (casefold, fscrypt),
+          #     jadi di sana nomount_lookup_dentry() dipanggil tepat sesudahnya.
+          #   - tmpfs: d_invalidate() yang terlambat diabaikan (hook di fs/dcache.c) dan
+          #     dentry negatif yang dilepas saat berkas dibuat dipulihkan di d_instantiate().
+          #     Tanpa ini berkas tmpfs bisa hilang dan inode-nya bocor saat umount.
+          #   - sdcardfs: ref top_data inode virtual dilepas di destroy_inode() (bocor 24 B tiap
+          #     inode), dan open() tidak lagi ENOENT selagi rule uid lain menutupi berkasnya.
           python3 - <<'NM_BACKPORT_PY'
           import sys
 
-          def baca(p):
-              with open(p) as f:
-                  return f.read()
+          H, C = "fs/nomount/nomount.h", "fs/nomount/nomount.c"
+
 
           def tambal(path, label, sudah, hunks):
-              s = baca(path)
-              if sudah:
+              """Lewati bila `sudah` ada di hulu; selain itu tiap anchor wajib tepat `n` kali."""
+              with open(path) as f:
+                  s = f.read()
+              if sudah in s:
                   print(f"OK: {label} sudah ada di hulu")
                   return
-              for lama, baru in hunks:
-                  if s.count(lama) != 1:
-                      sys.exit(f"ERROR: backport {label}: anchor ketemu {s.count(lama)} kali di {path}")
-                  s = s.replace(lama, baru, 1)
+              for lama, baru, *n in hunks:
+                  n = n[0] if n else 1
+                  if s.count(lama) != n:
+                      sys.exit(f"ERROR: {label}: anchor ketemu {s.count(lama)} kali (harus {n}) di {path} - audit ulang")
+                  s = s.replace(lama, baru)
+              if sudah not in s:
+                  sys.exit(f"ERROR: {label}: hasil tambalan tidak memuat penandanya")
               with open(path, "w") as f:
                   f.write(s)
-              print(f"Ditambal: {label} ({path})")
+              print(f"Ditambal: {label}")
 
-          H, C = "fs/nomount/nomount.h", "fs/nomount/nomount.c"
-          tambal(C, "2e696f6 PR #130 rename target ditolak sebelum rebind",
-                 "    if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }\n"
-                 "    if (rule_info->r_path.dentry) {\n" in baca(C), [
-              ("    if (rule_info->r_path.dentry) {\n"
-               "        int err = nm_rebind_path(rule_info);\n"
-               "        if (err) goto negative_dentry;\n"
-               "    }\n"
-               "\n"
-               "    if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;\n"
-               "    if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }\n"
-               "\n",
-               "    if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;\n"
-               "    if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }\n"
-               "    if (rule_info->r_path.dentry) {\n"
-               "        int err = nm_rebind_path(rule_info);\n"
-               "        if (err) goto negative_dentry;\n"
-               "    }\n"
-               "\n"),
+
+          tambal(C, "readdir memegang ref dir_node + cek opaque di bawah RCU",
+                 "nm_is_virtual_pos(ctx->pos)) && atomic_inc_not_zero(&n->refs))", [
+              ("(READ_ONCE(n->readdir_count) || nm_is_virtual_pos(ctx->pos)))\n"
+               "            dir_node = n;\n",
+               "(READ_ONCE(n->readdir_count) || nm_is_virtual_pos(ctx->pos)) && atomic_inc_not_zero(&n->refs))\n"
+               "            dir_node = n;\n"),
+              ("        if (!nm_is_uid_blocked(fsuid) && (rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))\n"
+               "            opaque = true;\n",
+               "        rcu_read_lock();\n"
+               "        if (!nm_is_uid_blocked(fsuid) && (rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))\n"
+               "            opaque = true;\n"
+               "        rcu_read_unlock();\n"),
+              ("    res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque);\n"
+               "    return res;\n",
+               "    res = nm_iterate_view(file, ctx, orig_fop, dir_node, true, opaque);\n"
+               "    nm_node_put(dir_node);\n"
+               "    return res;\n"),
           ])
-          pr131 = "nm_dir_lookup_tolerates_cross_sb" not in baca(H) + baca(C)
-          tambal(H, "5f33211ea PR #131 lookup dir backing lewat proxy", pr131, [
-              ("static bool nm_dir_lookup_tolerates_cross_sb(struct super_block *sb)\n"
+
+          tambal(C, "readdir selalu lewat proxy (entri tidak ganda)",
+                 "        return nm_call_iterate(real_file, ctx, fop);\n\n    struct nm_proxy_ctx proxy_ctx = {", [
+              ("    if (dir_node && READ_ONCE(dir_node->needs_proxy_count) == 0) {\n"
+               "        loff_t prev_pos = ctx->pos;\n"
+               "        res = nm_call_iterate(real_file, ctx, fop);\n"
+               "        if (res < 0 || ctx->pos != prev_pos) return res;\n"
+               "        ctx->pos = nm_pack_pos(0, 0);\n"
+               "        goto emit_virtual;\n"
+               "    }\n"
+               "\n", ""),
+          ])
+
+          tambal(C, "jenis rule dari d_type yang tetap, bukan inode backing",
+                 "rule->flags || rule->d_type != DT_REG", [
+              ("rule->flags || !S_ISREG(d_backing_inode(rule->r_path.dentry)->i_mode)",
+               "rule->flags || rule->d_type != DT_REG", 2),
+          ])
+
+          tambal(C, "jalur baca langsung hanya bila mapping punya .readpage",
+                 "nm_is_direct_fs_supported(r_inode->i_sb) && r_inode->i_mapping->a_ops->readpage;", [
+              ("info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);",
+               "info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb) && r_inode->i_mapping->a_ops->readpage;"),
+          ])
+
+          tambal(C, "i_link pinjaman dilepas sebelum inode virtual dihancurkan",
+                 "WRITE_ONCE(inode->i_link, NULL);", [
+              ("static inline void nm_destroy_virtual_inode(struct inode *inode)\n"
                "{\n"
-               "    switch (sb->s_magic) {\n"
-               "    case F2FS_SUPER_MAGIC:\n"
-               "    case EXT4_SUPER_MAGIC:\n"
-               "#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64\n"
-               "    case EROFS_SUPER_MAGIC_V1:\n"
-               "#endif\n"
-               "    case SQUASHFS_MAGIC:\n"
-               "        return true;\n"
-               "    default:\n"
-               "        return false;\n"
+               "    struct nm_inode_info *info = READ_ONCE(inode->i_private);\n"
+               "    if (!info) return;\n"
+               "\n"
+               "    WRITE_ONCE(inode->i_private, NULL);\n",
+               "static inline void nm_destroy_virtual_inode(struct inode *inode)\n"
+               "{\n"
+               "    struct nm_inode_info *info = xchg(&inode->i_private, NULL);\n"
+               "    if (!info) return;\n"
+               "\n"
+               "    /* Borrowed from r_inode; shmem and debugfs kfree() it with the inode */\n"
+               "    if (S_ISLNK(inode->i_mode)) WRITE_ONCE(inode->i_link, NULL);\n"),
+          ])
+
+          tambal(C, "inode virtual di kernfs dilepas lewat d_iput",
+                 "    .d_iput = nm_d_iput,\n", [
+              ("static const struct dentry_operations nm_dops = {\n"
+               "    .d_revalidate = nm_d_revalidate_fn,\n",
+               "/*\n"
+               " * s_op of these filesystems is not hooked, so their own evict_inode() would\n"
+               " * leak our info and take i_private for a kernfs_node. Release it with the\n"
+               " * last dentry: once unhashed, i_count == 1 means nobody else can reach it.\n"
+               " */\n"
+               "static void nm_d_iput(struct dentry *dentry, struct inode *inode)\n"
+               "{\n"
+               "    if (nm_inode_is_virtual(inode) && nm_is_kernfs(inode->i_sb) && hlist_empty(&inode->i_dentry)) {\n"
+               "        remove_inode_hash(inode);\n"
+               "        if (atomic_read(&inode->i_count) == 1) nm_destroy_virtual_inode(inode);\n"
                "    }\n"
+               "    iput(inode);\n"
                "}\n"
-               "\n", ""),
-          ])
-          tambal(C, "5f33211ea PR #131 lookup dir backing lewat proxy", pr131, [
-              ("    struct inode *r_dir;\n"
-               "    struct dentry *res;\n"
-               "    uid_t fsuid;\n"
-               "    bool uid_blocked, found = false, has_leaf = false;\n",
-               "    struct inode *r_dir;\n"
-               "    uid_t fsuid;\n"
-               "    bool uid_blocked, found = false;\n"),
-              ("    struct nm_leaf *leaf = nm_find_leaf_in_dir(READ_ONCE(info->dir_node), dentry->d_name.name, dentry->d_name.len);\n"
-               "    has_leaf = leaf != NULL;\n",
-               "    struct nm_leaf *leaf = nm_find_leaf_in_dir(READ_ONCE(info->dir_node), dentry->d_name.name, dentry->d_name.len);\n"),
-              ("    r_dir = d_backing_inode(info->r_path.dentry);\n"
                "\n"
-               "    if (r_dir->i_sb != dir->i_sb && !nm_dir_lookup_tolerates_cross_sb(r_dir->i_sb)) {\n",
-               "    r_dir = d_backing_inode(info->r_path.dentry);\n"
-               "    if (!r_dir->i_op || !r_dir->i_op->lookup) return ERR_PTR(-EOPNOTSUPP);\n"
-               "    {\n"),
-              ("    if (r_dir->i_op->lookup) {\n"
-               "        res = r_dir->i_op->lookup(r_dir, dentry, flags);\n"
-               "        if (!IS_ERR(res ? res : dentry) && has_leaf && !nm_is_pseudo_fs(r_dir->i_sb))\n"
-               "            nm_hijack_dentry_ops(dir, res ? res : dentry, false);\n"
-               "        return res;\n"
-               "    }\n"
-               "    return ERR_PTR(-EOPNOTSUPP);\n"
-               "\n", ""),
+               "static const struct dentry_operations nm_dops = {\n"
+               "    .d_iput = nm_d_iput,\n"
+               "    .d_revalidate = nm_d_revalidate_fn,\n"),
           ])
-          tambal(H, "c803cbf0a pinned_path", "struct path pinned_path;" in baca(H), [
-              ("    struct dentry *pinned_dentry;\n", "    struct path pinned_path;\n"),
+
+          tambal(C, "nm_cached_inode_test() membaca info di bawah RCU",
+                 "    rcu_guard();\n    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(", [
+              ("    struct nm_rule_info *rule = data;\n"
+               "    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(",
+               "    struct nm_rule_info *rule = data;\n"
+               "    rcu_guard();\n"
+               "    return nm_inode_is_virtual(inode) && nm_inode_matches_binding("),
           ])
-          tambal(C, "c803cbf0a pinned_path", "pinned_dentry" not in baca(C), [
-              ("    if (dir->pinned_dentry) dput(dir->pinned_dentry);\n"
-               "    kfree(rcu_dereference_raw(dir->children));\n",
-               "    kfree(rcu_dereference_raw(dir->children));\n"),
-              ("        if (dir_node->pinned_dentry) {\n"
-               "            struct dentry *pinned = dir_node->pinned_dentry;\n"
-               "            dir_node->pinned_dentry = NULL;\n"
-               "            dput(pinned);\n"
-               "        }\n",
-               "        if (dir_node->pinned_path.dentry) {\n"
-               "            struct path pinned = dir_node->pinned_path;\n"
-               "\n"
-               "            dir_node->pinned_path = (struct path){ .mnt = NULL, .dentry = NULL };\n"
-               "            path_put(&pinned);\n"
-               "        }\n"),
-              ("                if (!virtual && !dir->owner && !dir->pinned_dentry) dir->pinned_dentry = dget(path.dentry);\n",
-               "                if (!virtual && !dir->owner && !dir->pinned_path.dentry) {\n"
-               "                    dir->pinned_path = path;\n"
-               "                    path_get(&dir->pinned_path);\n"
-               "                }\n"),
-          ])
-          # 2b5911c6e (dev) menghapus cache r_file seluruhnya = superset e8af5331e.
-          tambal(C, "e8af5331e nm_open backing hilang",
-                 "info->r_file" not in baca(C)
-                 or "real_file->f_cred == file->f_cred && !nm_backing_gone(info->r_path.dentry)) {" in baca(C), [
-              ("real_file->f_cred == file->f_cred) {\n",
-               "real_file->f_cred == file->f_cred && !nm_backing_gone(info->r_path.dentry)) {\n"),
-          ])
-          # ba8e1db (dev): pin rule sering jadi satu-satunya ref, jadi unlink+create
-          # (update file modul, sed -i) membuat dentry backing negatif; master lalu
-          # -ENOENT selamanya. Mode diambil dari flag rule. nm_refresh_binding() dari
-          # commit yang sama tidak dibawa: mati (dev 59bbad9), inode cache dicocokkan
-          # lewat r_path sehingga rebind selalu memberi inode baru.
-          tambal(C, "ba8e1db rebind backing yang diganti",
-                 "else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;" in baca(C), [
-              ("    struct dentry *parent, *new;\n"
-               "    const char *name;\n",
-               "    struct dentry *parent, *new;\n"
-               "    umode_t mode;\n"
-               "    const char *name;\n"),
-              ("    if (!old_inode) return -ENOENT;\n"
-               "    if (!nm_backing_gone(dentry)) return 0;\n"
-               "\n",
-               "    if (!nm_backing_gone(dentry)) return 0;\n"
-               "\n"
-               "    if (old_inode) mode = old_inode->i_mode & S_IFMT;\n"
-               "    else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;\n"
-               "    else if (rule_info->flags & NM_FLAG_IS_DIR) mode = S_IFDIR;\n"
-               "    else mode = S_IFREG;\n"
-               "\n"),
-              ("    new = nm_lookup_one_len_unlocked(name, parent, len);\n"
-               "    dput(parent);\n",
-               "    if (!d_backing_inode(parent)) {\n"
-               "        dput(parent);\n"
-               "        return -ENOENT;\n"
-               "    }\n"
-               "\n"
-               "    new = nm_lookup_one_len_unlocked(name, parent, len);\n"
-               "    dput(parent);\n"),
-              ("((new_inode->i_mode ^ old_inode->i_mode) & S_IFMT)) {\n",
-               "((new_inode->i_mode ^ mode) & S_IFMT)) {\n"),
-          ])
-          # nm_rebind_path(): pointer d_name.name dipakai sesudah loop seqcount, di luar
-          # RCU. d_move() dapat mengganti nama eksternal dan membebaskannya lewat RCU
-          # (UAF). Salin nama di bawah rcu_read_lock() dan divalidasi seqcount yang sama.
+
           tambal(C, "nm_rebind_path salin d_name di bawah RCU",
-                 "char name[NAME_MAX + 1];" in baca(C), [
+                 "char name[NAME_MAX + 1];\n    unsigned seq;", [
               ("    const char *name;\n"
                "    unsigned seq;\n"
                "    u16 len;\n",
@@ -3191,129 +3159,550 @@ jobs:
                "        parent = dget_parent(dentry);\n"
                "        len = min_t(u32, READ_ONCE(dentry->d_name.len), NAME_MAX);\n"
                "        memcpy(name, READ_ONCE(dentry->d_name.name), len);\n"
+               "        name[len] = '\\0';\n"
                "        rcu_read_unlock();\n"
                "        if (!read_seqcount_retry(&dentry->d_seq, seq)) break;\n"),
           ])
 
-          hdr = baca(H)
-          src = baca(C)
-          if "struct path pinned_path;" not in hdr or "pinned_dentry" in hdr + src:
-              sys.exit("ERROR: sisa pinned_dentry / pinned_path hilang sesudah backport c803cbf0a")
-          if "nm_dir_lookup_tolerates_cross_sb" in hdr + src:
-              sys.exit("ERROR: sisa nm_dir_lookup_tolerates_cross_sb sesudah backport PR #131")
+          tambal(C, "nm_rebind_path tidak pernah menunggu kunci direktori",
+                 "new = d_hash_and_lookup(parent,", [
+              ("    new = nm_lookup_one_len_unlocked(name, parent, len);\n"
+               "    dput(parent);\n"
+               "    if (IS_ERR(new)) return PTR_ERR(new);\n"
+               "\n"
+               "    new_inode = d_backing_inode(new);\n",
+               "    /* our caller holds a directory lock, maybe this very one: never wait for another */\n"
+               "    if (inode_trylock(d_inode(parent))) {\n"
+               "        new = lookup_one_len(name, parent, len);\n"
+               "        inode_unlock(d_inode(parent));\n"
+               "    } else {\n"
+               "        new = d_hash_and_lookup(parent, &(struct qstr)QSTR_INIT(name, len));\n"
+               "    }\n"
+               "    dput(parent);\n"
+               "    if (!new) return -ENOENT;\n"
+               "    if (IS_ERR(new)) return PTR_ERR(new);\n"
+               "\n"
+               "    new_inode = d_backing_inode(new);\n"),
+          ])
 
-          i = src.find("static void nm_refresh_binding(struct inode *inode, const struct path *path)\n{")
-          if i < 0:
-              print("OK: nm_refresh_binding() tidak ada lagi di hulu")
-          else:
-              j = src.find("\n}\n", i)
-              if j < 0:
-                  sys.exit("ERROR: akhir nm_refresh_binding() tidak ditemukan")
-              body = src[i:j + 1]
-              lama = ("    path_get(path);\n"
-                      "    if (cmpxchg(&info->r_path.dentry, old, path->dentry) == old) dput(old);\n"
-                      "    else path_put(path);\n")
-              baru = ("    dget(path->dentry);\n"
-                      "    if (cmpxchg(&info->r_path.dentry, old, path->dentry) == old) dput(old);\n"
-                      "    else dput(path->dentry);\n")
-              if "path_get(" not in body:
-                  print("OK: nm_refresh_binding() sudah seimbang di hulu")
-              elif body.count(lama) == 1:
-                  src = src[:i] + body.replace(lama, baru) + src[j + 1:]
-                  with open("fs/nomount/nomount.c", "w") as f:
-                      f.write(src)
-                  print("Ditambal: nm_refresh_binding() dget/dput (ref vfsmount tidak bocor)")
-              else:
-                  sys.exit("ERROR: bentuk nm_refresh_binding() berubah - audit ulang")
+          tambal(C, "jalur gagal attach_parent melepas node->parent basi",
+                 "                struct nm_node *stale = node->parent;\n", [
+              ("            } else {\n"
+               "                RCU_INIT_POINTER(node->rules, NULL);\n"
+               "                nm_retire_array_locked(array);\n"
+               "            }\n",
+               "            } else {\n"
+               "                struct nm_node *stale = node->parent;\n"
+               "                RCU_INIT_POINTER(node->rules, NULL);\n"
+               "                nm_retire_array_locked(array);\n"
+               "                if (stale && !IS_ERR(nm_delete_child_locked(node, false))) {\n"
+               "                    WRITE_ONCE(node->parent, NULL);\n"
+               "                    nm_node_put(stale);\n"
+               "                }\n"
+               "            }\n"),
+          ])
 
-          tm_lama = "|| m == TMPFS_MAGIC"
-          tm_baru = "|| (m == TMPFS_MAGIC && r_inode->i_mapping->a_ops->readpage)"
-          if tm_baru in hdr:
-              print("OK: tmpfs di jalur langsung sudah dijaga .readpage")
-          elif tm_lama not in hdr:
-              print("OK: tmpfs tidak lewat jalur baca langsung")
-          elif hdr.count(tm_lama) == 1 and hdr.find(tm_lama) > hdr.find("static bool nm_can_read_direct(") > 0:
-              hdr = hdr.replace(tm_lama, tm_baru)
-              with open("fs/nomount/nomount.h", "w") as f:
-                  f.write(hdr)
-              print("Ditambal: tmpfs jalur langsung hanya bila mapping punya .readpage (shmem 4.14 tidak)")
-          else:
-              sys.exit("ERROR: bentuk nm_can_read_direct() berubah - audit ulang")
+          tambal(C, "posisi getdents memakai frag tiap anak",
+                 "cur_frag = nm_child_frag(nm_entries(array)[id].hash);", [
+              ("cur_frag = (id == index) ? nm_child_frag(nm_entries(array)[id].hash) : next_frag;",
+               "cur_frag = nm_child_frag(nm_entries(array)[id].hash);"),
+          ])
 
-          sp_lama = ("            } else {\n"
-                     "                RCU_INIT_POINTER(node->rules, NULL);\n"
-                     "                nm_retire_array_locked(array);\n"
-                     "            }\n")
-          sp_baru = ("            } else {\n"
-                     "                struct nm_node *stale = node->parent;\n"
-                     "                RCU_INIT_POINTER(node->rules, NULL);\n"
-                     "                nm_retire_array_locked(array);\n"
-                     "                if (stale && !IS_ERR(nm_delete_child_locked(node, false))) {\n"
-                     "                    WRITE_ONCE(node->parent, NULL);\n"
-                     "                    nm_node_put(stale);\n"
-                     "                }\n"
-                     "            }\n")
-          if "if (attach_parent) {" not in src:
-              print("OK: nm_add_rule_locked() tanpa jalur attach_parent")
-          elif sp_baru in src:
-              print("OK: parent basi node anchor sudah dilepas")
-          elif src.count(sp_lama) == 1 and src.find(sp_lama) > src.find("if (attach_parent) {") > 0:
-              src = src.replace(sp_lama, sp_baru)
-              with open("fs/nomount/nomount.c", "w") as f:
-                  f.write(src)
-              print("Ditambal: jalur gagal attach_parent melepas node->parent basi (ref tidak bocor)")
-          else:
-              sys.exit("ERROR: bentuk jalur gagal attach_parent berubah - audit ulang")
+          tambal(C, "d_type parent virtual DT_DIR",
+                 "d_type = rule->d_type ? rule->d_type : DT_DIR;", [
+              ("d_type = rule->d_type;", "d_type = rule->d_type ? rule->d_type : DT_DIR;"),
+          ])
 
-          fr_lama = "cur_frag = (id == index) ? nm_child_frag(nm_entries(array)[id].hash) : next_frag;"
-          fr_baru = "cur_frag = nm_child_frag(nm_entries(array)[id].hash);"
-          dt_lama = "d_type = rule->d_type;"
-          dt_baru = "d_type = rule->d_type ? rule->d_type : DT_DIR;"
-          for lama, baru, apa in ((fr_lama, fr_baru, "cur_frag tiap anak dari hash-nya"),
-                                  (dt_lama, dt_baru, "d_type parent virtual DT_DIR")):
-              if baru in src:
-                  print("OK: " + apa + " sudah di hulu")
-              elif lama not in src:
-                  print("OK: bentuk lama " + apa + " tidak ada di hulu")
-              elif src.count(lama) == 1 and src.find(lama) > src.find("nm_emit_virtual_children(") > 0:
-                  src = src.replace(lama, baru)
-                  with open("fs/nomount/nomount.c", "w") as f:
-                      f.write(src)
-                  print("Ditambal: " + apa)
-              else:
-                  sys.exit("ERROR: bentuk nm_emit_virtual_children() berubah - audit ulang")
+          tambal(C, "lseek memakai posisi file virtual, bukan real_file yang basi",
+                 "        real_file->f_pos = file->f_pos;\n", [
+              ("        loff_t ret = vfs_llseek(real_file, offset, whence);\n",
+               "        loff_t ret;\n"
+               "        real_file->f_pos = file->f_pos;\n"
+               "        ret = vfs_llseek(real_file, offset, whence);\n"),
+          ])
 
-          np_lama = "    u8 needs_proxy_count;\n"
-          np_baru = "    int needs_proxy_count;\n"
-          if np_lama in hdr:
-              if hdr.count(np_lama) != 1:
-                  sys.exit("ERROR: needs_proxy_count ganda di nomount.h - audit ulang")
-              hdr = hdr.replace(np_lama, np_baru)
-              with open("fs/nomount/nomount.h", "w") as f:
-                  f.write(hdr)
-              print("Ditambal: needs_proxy_count int (tidak membungkus di 256 anak)")
-          else:
-              print("OK: needs_proxy_count bukan u8")
+          tambal(C, "setattr tidak meneruskan ia_file virtual ke FS backing",
+                 "    attr->ia_valid &= ~ATTR_FILE;\n", [
+              ("    r_inode = info->r_inode;\n"
+               "    inode_lock(r_inode);\n",
+               "    r_inode = info->r_inode;\n"
+               "    /* fuse would take ia_file->private_data for its own fuse_file */\n"
+               "    attr->ia_valid &= ~ATTR_FILE;\n"
+               "    inode_lock(r_inode);\n"),
+          ])
 
-          op_lama = ("        if (!nm_is_uid_blocked(fsuid) && (rule = nm_select_rule(dir_node, fsuid)) && (rule->flags & NM_FLAG_OPAQUE))\n"
-                     "            opaque = true;\n")
-          op_baru = ("        rcu_read_lock();\n" + op_lama +
-                     "        rcu_read_unlock();\n")
-          i = src.find("static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)\n{")
-          j = src.find("\n}\n", i) if i >= 0 else -1
-          if i < 0 or j < 0:
-              print("OK: nm_hijacked_iterate_dir() berubah bentuk di hulu - cek opaque tidak disentuh")
-          elif "NM_FLAG_OPAQUE" not in src[i:j]:
-              print("OK: nm_hijacked_iterate_dir() tanpa cek opaque (dir_node dipegang ref)")
-          elif op_baru in src[i:j]:
-              print("OK: cek opaque nm_hijacked_iterate_dir() sudah di bawah RCU")
-          elif src[i:j].count(op_lama) == 1:
-              src = src[:i] + src[i:j].replace(op_lama, op_baru) + src[j:]
-              with open("fs/nomount/nomount.c", "w") as f:
-                  f.write(src)
-              print("Ditambal: cek opaque nm_hijacked_iterate_dir() di bawah rcu_read_lock()")
-          else:
-              sys.exit("ERROR: bentuk cek opaque nm_hijacked_iterate_dir() berubah - audit ulang")
+
+          tambal(H, "nm_drop_dentry lewat nm_unhash_dentry",
+                 "return nm_unhash_dentry(dentry) ? 0 : 1;", [
+              ("static void nm_node_put(struct nm_node *node);\n",
+               "static void nm_node_put(struct nm_node *node);\n"
+               "static bool nm_unhash_dentry(struct dentry *dentry);\n"),
+              ("    d_drop(dentry);\n"
+               "    return 0;\n",
+               "    return nm_unhash_dentry(dentry) ? 0 : 1;\n"),
+          ])
+
+          tambal(C, "entri asli tmpfs/ramfs yang tertutup rule bisa kembali",
+                 "static struct dentry *nm_claim_native(", [
+              ("/** Dentry revalidation **/\nstatic __always_inline int nm_revalidate_backing_child(",
+               """/** Shadowed natives on dcache-only filesystems **/
+
+          /*
+           * tmpfs, ramfs and friends have no directory besides the dcache: once a native
+           * dentry is unhashed, simple_lookup() never finds it again. The ones unhashed
+           * here are marked in d_time (unused by these filesystems) and rehashed when the
+           * name is looked up without a rule or leaves the rule tree. The mark covers the
+           * parent too, so that it does not survive a rename over the dentry. A negative
+           * dentry is marked as well: whoever holds it may be about to create the file, see
+           * nomount_instantiated(). The d_invalidate() that follows a revalidation can come
+           * after the rehash, nomount_keep_dentry() turns it away.
+           * Lock order: nm_mutex, nm_shadow_lock, parent d_lock, child d_lock.
+           */
+          static DEFINE_SPINLOCK(nm_shadow_lock);
+
+          static inline unsigned long nm_shadow_mark(const struct dentry *dentry)
+          {
+              return ((unsigned long)dentry->d_inode ^ (unsigned long)dentry->d_parent) | 1UL;
+          }
+
+          static bool nm_dcache_only(struct inode *dir)
+          {
+              rcu_guard();
+              const struct inode_operations *iop = smp_load_acquire(&dir->i_op);
+              struct nm_dir_ops *ops = nm_get_nm_iop(iop);
+              if (ops) iop = ops->orig_iop;
+              return iop && iop->lookup == simple_lookup;
+          }
+
+          /* Caller holds dentry->d_lock, which orders this against nm_claim_native(). */
+          static bool nm_name_has_node(struct inode *dir, const struct dentry *dentry)
+          {
+              rcu_guard();
+              struct nm_dir_ops *ops = nm_get_nm_iop(smp_load_acquire(&dir->i_op));
+              struct nm_node *node = ops ? rcu_dereference(ops->node) : NULL;
+              return node && nm_find_child(node, dentry->d_name.name, dentry->d_name.len);
+          }
+
+          /* Returns false when the dentry is a native that no rule covers (any more). */
+          static bool nm_unhash_dentry(struct dentry *dentry)
+          {
+              struct inode *inode, *dir;
+              bool drop = true;
+
+              spin_lock(&dentry->d_lock);
+              inode = dentry->d_inode;
+              dir = dentry->d_parent->d_inode;
+              if (dir && !IS_ROOT(dentry) && !(inode && nm_inode_is_virtual(inode)) && nm_dcache_only(dir)) {
+                  drop = nm_name_has_node(dir, dentry);
+                  if (drop && !d_unhashed(dentry)) dentry->d_time = nm_shadow_mark(dentry);
+              }
+              if (drop) __d_drop(dentry);
+              spin_unlock(&dentry->d_lock);
+              return drop;
+          }
+
+          /* A really removed native must not be taken for a shadowed one. */
+          static void nm_forget_native(struct dentry *dentry)
+          {
+              spin_lock(&dentry->d_lock);
+              dentry->d_time = 0;
+              __d_drop(dentry);
+              spin_unlock(&dentry->d_lock);
+          }
+
+          /* A rule removed during the lookup must not leave its dentry in native listings. */
+          static void nm_drop_stale_virtual(struct inode *dir, struct dentry *dentry)
+          {
+              if (!nm_dcache_only(dir)) return;
+              spin_lock(&dentry->d_lock);
+              if (!nm_name_has_node(dir, dentry)) __d_drop(dentry);
+              spin_unlock(&dentry->d_lock);
+          }
+
+          /*
+           * With a name: return its native child, rehashed if it was shadowed.
+           * Without: the same for the next shadowed child that no rule covers any more,
+           * dropping left-over virtual children on the way.
+           */
+          static struct dentry *nm_claim_native(struct dentry *parent, const struct qstr *name)
+          {
+              struct inode *dir = d_inode(parent);
+              struct dentry *child, *found = NULL;
+
+              spin_lock(&nm_shadow_lock);
+              spin_lock(&parent->d_lock);
+              list_for_each_entry(child, &parent->d_subdirs, d_child) {
+                  struct inode *inode;
+                  bool match;
+
+                  spin_lock_nested(&child->d_lock, DENTRY_D_LOCK_NESTED);
+                  inode = child->d_inode;
+                  if (name) match = child->d_name.len == name->len && !memcmp(child->d_name.name, name->name, name->len);
+                  else match = !nm_name_has_node(dir, child);
+                  if (inode && match) {
+                      if (nm_inode_is_virtual(inode)) {
+                          if (!name) __d_drop(child);
+                      } else if (d_unhashed(child) ? inode->i_nlink && child->d_time == nm_shadow_mark(child) : name != NULL) {
+                          found = dget_dlock(child);
+                      }
+                  }
+                  spin_unlock(&child->d_lock);
+                  if (found) break;
+              }
+              spin_unlock(&parent->d_lock);
+              if (found && d_unhashed(found)) {
+                  nm_hijack_dentry_ops(dir, found, false);
+                  /* a rename or unlink may have come first, the rule removal holds no dir lock */
+                  spin_lock(&found->d_lock);
+                  if (d_unhashed(found) && found->d_time == nm_shadow_mark(found)) nomount_rehash_locked(found);
+                  spin_unlock(&found->d_lock);
+              }
+              spin_unlock(&nm_shadow_lock);
+              return found;
+          }
+
+          /** Dentry revalidation **/
+          static __always_inline int nm_revalidate_backing_child("""),
+              ("    if (!IS_ERR(res))\n"
+               "        nm_hijack_dentry_ops(dir, res ? res : dentry, true);\n",
+               "    if (!IS_ERR(res)) {\n"
+               "        nm_hijack_dentry_ops(dir, res ? res : dentry, true);\n"
+               "        nm_drop_stale_virtual(dir, res ? res : dentry);\n"
+               "    }\n"),
+              ("negative_dentry:\n"
+               "    nm_hijack_dentry_ops(dir, dentry, true);\n"
+               "    d_drop(dentry);\n"
+               "    res = NULL;\n",
+               "negative_dentry:\n"
+               "    /* a hidden native entry may own the name: ext4 would add a second one */\n"
+               "    if (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)) {\n"
+               "        res = ERR_PTR(-EEXIST);\n"
+               "        goto out;\n"
+               "    }\n"
+               "    nm_hijack_dentry_ops(dir, dentry, true);\n"
+               "    d_drop(dentry);\n"
+               "    res = NULL;\n"),
+              ("        target = (res = orig_iop->lookup(dir, dentry, flags)) ? res : dentry;\n",
+               "        res = orig_iop->lookup == simple_lookup ? nm_claim_native(dentry->d_parent, &dentry->d_name) : NULL;\n"
+               "        if (!res) res = orig_iop->lookup(dir, dentry, flags);\n"
+               "        target = res ? res : dentry;\n"),
+              ("    if (d) { d_drop(d); dput(d); }\n",
+               "    if (d) { nm_unhash_dentry(d); dput(d); }\n"),
+              ("d_drop(anchor.dentry);", "nm_unhash_dentry(anchor.dentry);", 2),
+              ("        return orig_iop->unlink(dir, dentry);\n",
+               "    {\n"
+               "        ret = orig_iop->unlink(dir, dentry);\n"
+               "        if (!ret && nm_dcache_only(dir)) nm_forget_native(dentry);\n"
+               "        return ret;\n"
+               "    }\n"),
+              ("        return orig_iop->rename(IDMAP_CALL old_dir, old_dentry, new_dir, new_dentry, flags);\n",
+               "    {\n"
+               "        int ret = orig_iop->rename(IDMAP_CALL old_dir, old_dentry, new_dir, new_dentry, flags);\n"
+               "        if (!ret && new_inode && !(flags & RENAME_EXCHANGE) && nm_dcache_only(new_dir)) nm_forget_native(new_dentry);\n"
+               "        return ret;\n"
+               "    }\n"),
+              ("static void nm_put_pinned_path_locked(struct nm_node *node)\n{\n",
+               "static void nm_restore_natives_locked(struct nm_node *node)\n"
+               "{\n"
+               "    struct dentry *parent = node->pinned_path.dentry, *child;\n"
+               "\n"
+               "    if (!parent || !nm_dcache_only(d_inode(parent))) return;\n"
+               "    while ((child = nm_claim_native(parent, NULL))) {\n"
+               "        struct inode *dir = d_inode(parent);\n"
+               "        /* rmdir overlooked the shadowed children: finish their removal */\n"
+               "        if (IS_DEADDIR(dir)) {\n"
+               "            const struct inode_operations *iop = nm_get_real_iop(dir);\n"
+               "            int (*remove)(struct inode *, struct dentry *) = d_is_dir(child) ? iop->rmdir : iop->unlink;\n"
+               "            if (remove && !remove(dir, child)) nm_forget_native(child);\n"
+               "        }\n"
+               "        dput(child);\n"
+               "    }\n"
+               "}\n"
+               "\n"
+               "static void nm_put_pinned_path_locked(struct nm_node *node)\n{\n"),
+              ("    rcu_assign_pointer(node->children, children);\n",
+               "    rcu_assign_pointer(node->children, children);\n"
+               "    nm_restore_natives_locked(node);\n"),
+              ("                nm_drop_child_dentry(anchor.dentry, name, name_len);\n"
+               "            if (have_anchor) path_put(&anchor);\n",
+               "                nm_drop_child_dentry(anchor.dentry, name, name_len);\n"
+               "            /* keep the directory: shadowed natives are restored through it */\n"
+               "            if (have_anchor && !err && !parent->pinned_path.dentry && nm_dcache_only(d_inode(anchor.dentry)))\n"
+               "                parent->pinned_path = anchor;\n"
+               "            else if (have_anchor) path_put(&anchor);\n"),
+              ("    rcu_read_unlock();\n"
+               "\n"
+               "    if (unlikely(!orig_fop || !dir_node))\n",
+               "    rcu_read_unlock();\n"
+               "\n"
+               "    if (nm_fop && nm_dcache_only(file_inode(file))) {\n"
+               "        struct dentry *child;\n"
+               "        while ((child = nm_claim_native(file->f_path.dentry, NULL))) dput(child);\n"
+               "    }\n"
+               "    if (unlikely(!orig_fop || !dir_node))\n"),
+              # readdir: the dcache listing misses shadowed natives and shows virtual ones
+              ("    bool native_view;\n};\n",
+               "    bool native_view;\n"
+               "    bool dcache_only;\n"
+               "    bool uid_blocked;\n"
+               "};\n"),
+              ("        struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;\n"
+               "        if (unlikely(rule && (!proxy->native_view",
+               "        struct nm_rule *rule = node && !proxy->uid_blocked ? nm_select_rule(node, proxy->fsuid) : NULL;\n"
+               "        if (unlikely((node && proxy->dcache_only) || (rule && (!proxy->native_view"),
+              ("nm_rule_needs_readdir(node, rule)))) {\n"
+               "            proxy->ctx.pos = offset;\n",
+               "nm_rule_needs_readdir(node, rule))))) {\n"
+               "            proxy->ctx.pos = offset;\n"),
+              ("static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_node *dir_node, uid_t fsuid, bool native_view)\n",
+               "/* native_dir: dcache-only directory whose natives are listed here where no rule applies */\n"
+               "static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_node *dir_node, uid_t fsuid, bool native_view,\n"
+               "                                            struct dentry *native_dir, bool uid_blocked)\n"),
+              ("        bool do_emit = false, has_more = false;\n",
+               "        bool do_emit = false, has_more = false, want_native = false;\n"),
+              ("            struct nm_rule *rule = nm_select_rule(node, fsuid);\n"
+               "            cur_frag",
+               "            struct nm_rule *rule = uid_blocked ? NULL : nm_select_rule(node, fsuid);\n"
+               "            cur_frag"),
+              ("                    do_emit = true;\n"
+               "                }\n"
+               "            }\n",
+               "                    do_emit = true;\n"
+               "                }\n"
+               "            } else if (!rule && native_dir && node->name_len <= NAME_MAX) {\n"
+               "                name_len = node->name_len;\n"
+               "                memcpy(name_buf, nm_node_name(node), name_len);\n"
+               "                want_native = true;\n"
+               "            }\n"),
+              ("        if (!has_more) break;\n",
+               "        if (!has_more) break;\n"
+               "\n"
+               "        if (want_native) {\n"
+               "            struct dentry *native = nm_claim_native(native_dir, &(struct qstr)QSTR_INIT(name_buf, name_len));\n"
+               "            if (native) {\n"
+               "                v_ino = d_inode(native)->i_ino;\n"
+               "                d_type = nm_mode_to_dtype(d_inode(native)->i_mode);\n"
+               "                do_emit = true;\n"
+               "                dput(native);\n"
+               "            }\n"
+               "        }\n"),
+              ("    bool uid_blocked = nm_is_uid_blocked(fsuid);\n"
+               "    int res = 0;\n",
+               "    bool uid_blocked = nm_is_uid_blocked(fsuid);\n"
+               "    struct dentry *native_dir = native_view && nm_dcache_only(file_inode(file)) ? file->f_path.dentry : NULL;\n"
+               "    int res = 0;\n"),
+              ("    if (unlikely(uid_blocked || !dir_node))\n",
+               "    if (unlikely((uid_blocked && !native_dir) || !dir_node))\n"),
+              (".fsuid = fsuid, .native_view = native_view,\n",
+               ".fsuid = fsuid, .native_view = native_view,\n"
+               "        .dcache_only = native_dir, .uid_blocked = uid_blocked,\n"),
+              ("    if (likely(!uid_blocked))\n"
+               "        nm_emit_virtual_children(ctx, dir_node, fsuid, native_view);\n",
+               "    if (likely(!uid_blocked || native_dir))\n"
+               "        nm_emit_virtual_children(ctx, dir_node, fsuid, native_view, opaque && !uid_blocked ? NULL : native_dir, uid_blocked);\n"),
+          ])
+
+
+          tambal(C, "revalidate terpasang sebelum dentry terbit (uid lain tidak kecolongan)",
+                 "nm_lookup_sets_dops", [
+              ("/*** i_op / s_op / f_op Hijacking Hooks ***/\n",
+               "/*** i_op / s_op / f_op Hijacking Hooks ***/\n"
+               "/*\n"
+               " * Lookups that call d_set_d_op() themselves need a dentry without d_op. They\n"
+               " * call nomount_lookup_dentry() right after it instead.\n"
+               " */\n"
+               "static bool nm_lookup_sets_dops(struct inode *dir)\n"
+               "{\n"
+               "#ifdef CONFIG_UNICODE\n"
+               "    if (dir->i_sb->s_encoding) return true;\n"
+               "#endif\n"
+               "    return IS_ENCRYPTED(dir) || dir->i_sb->s_magic == SDCARDFS_SUPER_MAGIC;\n"
+               "}\n\n"),
+              ("    res = d_splice_alias(inode, dentry);\n",
+               "    /* revalidation has to be in place before other UIDs can find the dentry */\n"
+               "    nm_hijack_dentry_ops(dir, dentry, true);\n"
+               "    res = d_splice_alias(inode, dentry);\n"),
+              ("        if (!res) res = orig_iop->lookup(dir, dentry, flags);\n",
+               "        if (!res && has_node && !sb_pseudo && !nm_lookup_sets_dops(dir)) {\n"
+               "            bool simple = orig_iop->lookup == simple_lookup && dentry->d_name.len <= NAME_MAX;\n"
+               "            if (simple && !dentry->d_op) d_set_d_op(dentry, &simple_dentry_operations);\n"
+               "            nm_hijack_dentry_ops(dir, dentry, false);\n"
+               "            /* simple_lookup() without its d_set_d_op(), which would warn now */\n"
+               "            if (simple) {\n"
+               "                d_add(dentry, NULL);\n"
+               "                return NULL;\n"
+               "            }\n"
+               "        }\n"
+               "        if (!res) res = orig_iop->lookup(dir, dentry, flags);\n"),
+          ])
+
+
+          # ext4/f2fs (casefold, fscrypt) dan sdcardfs memasang d_op sendiri di dalam lookup.
+          tambal(C, "hook d_op untuk lookup ext4/f2fs/sdcardfs", "nomount_lookup_dentry(struct dentry", [
+              ("static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)\n{\n",
+               "/* Called by such a lookup once d_op is final and before the dentry is hashed. */\n"
+               "void nomount_lookup_dentry(struct dentry *dentry)\n"
+               "{\n"
+               "    struct inode *dir = d_inode(dentry->d_parent);\n"
+               "    if (dir && nm_name_has_node(dir, dentry)) nm_hijack_dentry_ops(dir, dentry, false);\n"
+               "}\n\n"
+               "static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)\n{\n"),
+          ])
+          tambal("include/linux/dcache.h", "deklarasi nomount_lookup_dentry", "nomount_lookup_dentry", [
+              ("extern void d_set_d_op(struct dentry *dentry, const struct dentry_operations *op);\n",
+               "extern void d_set_d_op(struct dentry *dentry, const struct dentry_operations *op);\n"
+               "#ifdef CONFIG_NOMOUNT\n"
+               "extern void nomount_lookup_dentry(struct dentry *dentry);\n"
+               "extern void nomount_instantiated(struct dentry *dentry);\n"
+               "extern bool nomount_keep_dentry(struct dentry *dentry);\n"
+               "extern void nomount_rehash_locked(struct dentry *dentry);\n"
+               "#else\n"
+               "static inline void nomount_lookup_dentry(struct dentry *dentry) { }\n"
+               "static inline void nomount_instantiated(struct dentry *dentry) { }\n"
+               "static inline bool nomount_keep_dentry(struct dentry *dentry) { return false; }\n"
+               "#endif\n"),
+          ])
+          for berkas, baris in (
+              ("fs/ext4/namei.c", "\tgeneric_set_encrypted_ci_d_ops(dir, dentry);\n"),
+              ("fs/f2fs/namei.c", "\tgeneric_set_encrypted_ci_d_ops(dir, dentry);\n"),
+              ("fs/sdcardfs/lookup.c", "\td_set_d_op(dentry, &sdcardfs_ci_dops);\n"),
+          ):
+              tambal(berkas, f"panggilan hook d_op di {berkas}", "nomount_lookup_dentry", [
+                  (baris, baris + "\tnomount_lookup_dentry(dentry);\n"),
+              ])
+
+
+          # tmpfs: dentry yang dilepas revalidasi tidak boleh hilang dari satu-satunya direktorinya.
+          tambal(C, "dentry tmpfs selamat dari create dan d_invalidate() yang balapan", "nomount_keep_dentry(struct dentry", [
+              ("/** Ops tables **/\n",
+               "/*\n"
+               " * d_instantiate() on an unhashed dentry. If a rule dropped it while it was still\n"
+               " * negative, the new file has to become reachable again. The creator holds the\n"
+               " * directory lock, so d_parent is stable. O_TMPFILE has no links and stays out.\n"
+               " */\n"
+               "void nomount_instantiated(struct dentry *dentry)\n"
+               "{\n"
+               "    if (dentry->d_time != ((unsigned long)dentry->d_parent | 1UL)) return;\n"
+               "    nm_hijack_dentry_ops(d_inode(dentry->d_parent), dentry, false);\n"
+               "    spin_lock(&dentry->d_lock);\n"
+               "    if (d_unhashed(dentry) && dentry->d_inode->i_nlink) nomount_rehash_locked(dentry);\n"
+               "    spin_unlock(&dentry->d_lock);\n"
+               "}\n\n"
+               "/* nm_unhash_dentry() decided already; a later d_invalidate() has nothing to add. */\n"
+               "bool nomount_keep_dentry(struct dentry *dentry)\n"
+               "{\n"
+               "    const struct dentry_operations *dop;\n"
+               "    struct inode *inode, *dir;\n"
+               "    bool keep;\n\n"
+               "    spin_lock(&dentry->d_lock);\n"
+               "    dop = dentry->d_op;\n"
+               "    inode = dentry->d_inode;\n"
+               "    dir = dentry->d_parent->d_inode;\n"
+               "    keep = dop && dop->d_revalidate == nm_d_revalidate_fn && dir && !IS_ROOT(dentry) &&\n"
+               "           !(inode && nm_inode_is_virtual(inode)) && nm_dcache_only(dir);\n"
+               "    spin_unlock(&dentry->d_lock);\n"
+               "    return keep;\n"
+               "}\n\n"
+               "/** Ops tables **/\n"),
+          ])
+          tambal("fs/dcache.c", "hook tmpfs di fs/dcache.c", "nomount_keep_dentry", [
+              ("EXPORT_SYMBOL(d_rehash);\n",
+               "EXPORT_SYMBOL(d_rehash);\n\n"
+               "#ifdef CONFIG_NOMOUNT\n"
+               "/* caller holds d_lock and has checked d_unhashed() */\n"
+               "void nomount_rehash_locked(struct dentry *entry)\n"
+               "{\n"
+               "\t__d_rehash(entry);\n"
+               "}\n"
+               "#endif\n"),
+              ("\t\tspin_unlock(&inode->i_lock);\n\t}\n}\nEXPORT_SYMBOL(d_instantiate);\n",
+               "\t\tspin_unlock(&inode->i_lock);\n"
+               "\t\tif (unlikely(d_unhashed(entry)))\n"
+               "\t\t\tnomount_instantiated(entry);\n"
+               "\t}\n}\nEXPORT_SYMBOL(d_instantiate);\n"),
+              ("void d_invalidate(struct dentry *dentry)\n{\n",
+               "void d_invalidate(struct dentry *dentry)\n{\n"
+               "\tif (nomount_keep_dentry(dentry))\n"
+               "\t\treturn;\n\n"),
+          ])
+          tambal("fs/sdcardfs/super.c", "inode virtual di sdcardfs tidak bocor", "never saw sdcardfs_evict_inode", [
+              ("static void sdcardfs_destroy_inode(struct inode *inode)\n{\n",
+               "static void sdcardfs_destroy_inode(struct inode *inode)\n{\n"
+               "\t/* NoMount inodes never saw sdcardfs_evict_inode(), drop their top reference */\n"
+               "\tset_top(SDCARDFS_I(inode), NULL);\n"),
+          ])
+          tambal("fs/sdcardfs/file.c", "sdcardfs membuka berkas asli yang sedang ditutup rule uid lain", "lower_inode(inode)->i_nlink", [
+              ("\tif (d_unhashed(dentry)) {\n",
+               "\t/* NoMount unhashes live dentries, only a removed file has no links */\n"
+               "\tif (d_unhashed(dentry) && !sdcardfs_lower_inode(inode)->i_nlink) {\n"),
+          ])
+
+
+          # rename/link: ext4 dan f2fs tidak boleh menerima inode virtual sebagai miliknya.
+          tambal(C, "penanda inode virtual untuk VFS", "bool nomount_is_virtual(struct inode", [
+              ("/** Ops tables **/\n",
+               "bool nomount_is_virtual(struct inode *inode)\n"
+               "{\n"
+               "    smp_rmb(); /* find_inode_fast() saw i_ino, pairs with nm_init_prealloc_inode() */\n"
+               "    return inode && nm_inode_is_virtual(inode);\n"
+               "}\n\n"
+               "/** Ops tables **/\n"),
+              ("    inode->i_ino = v_ino;\n    inode->i_private = info;\n",
+               "    inode->i_private = info;\n"
+               "    /* i_op first: nomount_is_virtual() has to recognise every inode carrying this number */\n"
+               "    smp_store_release(&inode->i_ino, v_ino);\n"),
+              ("static int nm_cached_inode_set(struct inode *inode, void *data) { return 0; }\n",
+               "static int nm_cached_inode_set(struct inode *inode, void *data)\n"
+               "{\n"
+               "    inode->i_ino = 0; /* the slab object still carries the number of its previous user */\n"
+               "    return 0;\n"
+               "}\n"),
+          ])
+          tambal("fs/internal.h", "deklarasi nomount_is_virtual", "nomount_is_virtual", [
+              ("extern void __init mnt_init(void);\n",
+               "extern void __init mnt_init(void);\n"
+               "#ifdef CONFIG_NOMOUNT\n"
+               "extern bool nomount_is_virtual(struct inode *inode);\n"
+               "#else\n"
+               "static inline bool nomount_is_virtual(struct inode *inode) { return false; }\n"
+               "#endif\n"),
+          ])
+          tambal("fs/namei.c", "rename dan link menolak inode virtual", "nomount_is_virtual", [
+              ("\tif (!dir->i_op->link)\n\t\treturn -EPERM;\n",
+               "\tif (!dir->i_op->link || nomount_is_virtual(inode))\n\t\treturn -EPERM;\n"),
+              ("\tif (!old_dir->i_op->rename)\n\t\treturn -EPERM;\n",
+               "\tif (!old_dir->i_op->rename || nomount_is_virtual(new_dir) ||\n"
+               "\t    nomount_is_virtual(source) || nomount_is_virtual(target))\n"
+               "\t\treturn -EPERM;\n"),
+              ("\tif (old_path.mnt != new_path.mnt)\n\t\tgoto exit2;\n\n\terror = -EBUSY;\n",
+               "\tif (old_path.mnt != new_path.mnt)\n\t\tgoto exit2;\n\n"
+               "\t/* a lookup in a virtual directory locks its backing one, which may be the other side */\n"
+               "\terror = -EPERM;\n"
+               "\tif (nomount_is_virtual(d_inode(old_path.dentry)) ||\n"
+               "\t    nomount_is_virtual(d_inode(new_path.dentry)))\n"
+               "\t\tgoto exit2;\n\n"
+               "\terror = -EBUSY;\n"),
+          ])
+          # Inode virtual di-hash dengan kunci alamat tetapi memakai nomor inode asli.
+          tambal("fs/inode.c", "pencarian nomor inode melewati inode virtual", "nomount_is_virtual", [
+              ("\t\tif (inode->i_ino != ino)\n\t\t\tcontinue;\n",
+               "\t\tif (inode->i_ino != ino || nomount_is_virtual(inode))\n\t\t\tcontinue;\n"),
+              ("\t\t\tif (old->i_ino != ino)\n\t\t\t\tcontinue;\n",
+               "\t\t\tif (old->i_ino != ino || nomount_is_virtual(old))\n\t\t\t\tcontinue;\n"),
+          ])
+          # move_range/move_ext menerima fd tujuan dari user: tolak yang bukan inode FS itu sendiri.
+          tambal("fs/f2fs/file.c", "F2FS_IOC_MOVE_RANGE menolak inode virtual", "dst->i_op != &f2fs_file_inode_operations", [
+              ("\t\t\t\tsrc->i_sb != dst->i_sb)\n",
+               "\t\t\t\tsrc->i_sb != dst->i_sb ||\n"
+               "\t\t\t\t(S_ISREG(dst->i_mode) &&\n"
+               "\t\t\t\t dst->i_op != &f2fs_file_inode_operations)) /* NoMount */\n"),
+          ])
+          tambal("fs/ext4/move_extent.c", "EXT4_IOC_MOVE_EXT menolak inode virtual", "donor_inode->i_op != &ext4_file_inode_operations", [
+              ("\tif (orig_inode->i_sb != donor_inode->i_sb) {\n",
+               "\tif (orig_inode->i_sb != donor_inode->i_sb ||\n"
+               "\t    (S_ISREG(donor_inode->i_mode) && /* NoMount */\n"
+               "\t     donor_inode->i_op != &ext4_file_inode_operations)) {\n"),
+          ])
           NM_BACKPORT_PY
 
           # Penjaga sentinel -2L, evict inode virtual generik, dan encode_fh FS 4.14
