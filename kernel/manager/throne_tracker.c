@@ -369,6 +369,10 @@ bad_line:
 	if (prune_only)
 		goto prune;
 
+	// a skipped line may be the manager's, keep the crowned one
+	if (partial && ksu_is_manager_appid_valid())
+		goto out;
+
 	// first, check if manager_uid exist!
 	// scan all matching entries so an unverified extra package cannot invalidate a crowned manager
 	bool crowned_present = false;
