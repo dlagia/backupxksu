@@ -453,7 +453,9 @@ pub fn load_system_prop() -> Result<()> {
         }
         info!("load {} system.prop", module.display());
 
-        crate::resetprop::load_system_prop_file(&system_prop)?;
+        if let Err(e) = crate::resetprop::load_system_prop_file(&system_prop) {
+            warn!("Failed to load {}: {e:#}", system_prop.display());
+        }
 
         Ok(())
     })?;
@@ -689,39 +691,73 @@ pub fn regenerate_preinit() -> Result<()> {
     rc.and(preinit)
 }
 
-pub fn handle_updated_modules() -> Result<()> {
-    let modules_root = Path::new(MODULE_DIR);
-    foreach_module(ModuleType::Updated, |updated_module| {
-        if !updated_module.is_dir() {
-            return Ok(());
-        }
+fn apply_updated_module(updated_module: &Path) -> Result<()> {
+    let Some(name) = updated_module.file_name() else {
+        return Ok(());
+    };
 
-        if let Some(name) = updated_module.file_name() {
-            let module_dir = modules_root.join(name);
-            let mut disabled = false;
-            let mut removed = false;
-            if module_dir.exists() {
-                // If the old module is disabled, we need to also disable the new one
-                disabled = module_dir.join(defs::DISABLE_FILE_NAME).exists();
-                removed = module_dir.join(defs::REMOVE_FILE_NAME).exists();
-                remove_dir_all(&module_dir)?;
-            }
-            rename(updated_module, &module_dir)?;
-            if removed {
-                let path = module_dir.join(defs::REMOVE_FILE_NAME);
-                if let Err(e) = ensure_file_exists(&path) {
-                    warn!("Failed to create {}: {e}", path.display());
-                }
-            } else if disabled {
-                let path = module_dir.join(defs::DISABLE_FILE_NAME);
-                if let Err(e) = ensure_file_exists(&path) {
-                    warn!("Failed to create {}: {e}", path.display());
-                }
-            }
+    let module_dir = Path::new(MODULE_DIR).join(name);
+    let mut disabled = false;
+    let mut removed = false;
+    if module_dir.exists() {
+        // If the old module is disabled, we need to also disable the new one
+        disabled = module_dir.join(defs::DISABLE_FILE_NAME).exists();
+        removed = module_dir.join(defs::REMOVE_FILE_NAME).exists();
+        remove_dir_all(&module_dir)?;
+    }
+    rename(updated_module, &module_dir)?;
+    if removed {
+        let path = module_dir.join(defs::REMOVE_FILE_NAME);
+        if let Err(e) = ensure_file_exists(&path) {
+            warn!("Failed to create {}: {e}", path.display());
+        }
+    } else if disabled {
+        let path = module_dir.join(defs::DISABLE_FILE_NAME);
+        if let Err(e) = ensure_file_exists(&path) {
+            warn!("Failed to create {}: {e}", path.display());
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_updated_modules() -> Result<()> {
+    foreach_module(ModuleType::Updated, |updated_module| {
+        // One stuck module must not hold back the updates of the others
+        if let Err(e) = apply_updated_module(updated_module) {
+            warn!("Failed to update {}: {e}", updated_module.display());
         }
         Ok(())
-    })?;
-    Ok(())
+    })
+}
+
+/// Unpack the zip into `updated_dir` and run its install script
+fn populate_updated_dir(
+    zip: &str,
+    updated_dir: &Path,
+    is_metamodule: bool,
+    module_id: &str,
+) -> Result<()> {
+    ensure_clean_dir(updated_dir)?;
+    info!("target dir: {}", updated_dir.display());
+
+    // Extract zip to target directory
+    println!("- Extracting module files");
+    let file = File::open(zip)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    archive.extract(updated_dir)?;
+    // Only installer.sh may request a hot install, not a file shipped in the zip
+    std::fs::remove_file(updated_dir.join(defs::HOT_INSTALL_MARKER)).ok();
+
+    // Set permission and selinux context for $MOD/system
+    let module_system_dir = updated_dir.join("system");
+    if module_system_dir.exists() {
+        set_permissions(&module_system_dir, Permissions::from_mode(0o755))?;
+        restore_syscon(&module_system_dir)?;
+    }
+
+    // Execute install script
+    println!("- Running module installer");
+    exec_install_script(zip, is_metamodule, module_id)
 }
 
 fn install_module_to_system(zip: &str) -> Result<String> {
@@ -838,27 +874,15 @@ fn install_module_to_system(zip: &str) -> Result<String> {
 
     // Prepare target directory
     println!("- Installing to {}", updated_dir.display());
-    ensure_clean_dir(&updated_dir)?;
-    info!("target dir: {}", updated_dir.display());
-
-    // Extract zip to target directory
-    println!("- Extracting module files");
-    let file = File::open(zip)?;
-    let mut archive = zip::ZipArchive::new(file)?;
-    archive.extract(&updated_dir)?;
-    // Only installer.sh may request a hot install, not a file shipped in the zip
-    std::fs::remove_file(updated_dir.join(defs::HOT_INSTALL_MARKER)).ok();
-
-    // Set permission and selinux context for $MOD/system
-    let module_system_dir = updated_dir.join("system");
-    if module_system_dir.exists() {
-        set_permissions(&module_system_dir, Permissions::from_mode(0o755))?;
-        restore_syscon(&module_system_dir)?;
+    if let Err(e) = populate_updated_dir(zip, &updated_dir, is_metamodule, module_id) {
+        // A partial dir left here would replace the working module on next boot
+        if updated_dir.exists()
+            && let Err(e) = remove_dir_all(&updated_dir)
+        {
+            warn!("Failed to remove {}: {e}", updated_dir.display());
+        }
+        return Err(e);
     }
-
-    // Execute install script
-    println!("- Running module installer");
-    exec_install_script(zip, is_metamodule, module_id)?;
 
     if let Some(request) = hot_install::take_request(&updated_dir)
         && hot_install::apply(module_id, is_metamodule, &request)
