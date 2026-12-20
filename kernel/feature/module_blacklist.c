@@ -90,8 +90,12 @@ static inline void ksu_hook_syscall_init_module(void)
 	replace_syscall((void *)&aarch64_finit_module, __AARCH64_finit_module, (void *)hook_aarch64_finit_module_ret, native_sct);
 
 	struct task_struct *t = kthread_run(ksu_unhook_syscall_init_module, NULL, "kthread");
-	if (!IS_ERR(t))
-		unhook_init_module_thread = t;
+	if (IS_ERR(t))
+		return;
+
+	// it exits by itself on boot completed, pin it so kthread_stop never sees a freed task
+	get_task_struct(t);
+	unhook_init_module_thread = t;
 }
 #endif
 
@@ -148,6 +152,7 @@ void __exit ksu_module_blacklist_exit(void)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64) && defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
 	if (unhook_init_module_thread) {
 		kthread_stop(unhook_init_module_thread);
+		put_task_struct(unhook_init_module_thread);
 		unhook_init_module_thread = nullptr;
 	} else {
 		restore_syscall((void *)&aarch64_init_module, __AARCH64_init_module, (void *)hook_aarch64_init_module_ret, native_sct);

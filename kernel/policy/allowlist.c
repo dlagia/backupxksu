@@ -447,7 +447,10 @@ static void do_persistent_allow_list()
 	}
 
 	hash_for_each (allow_list, i, p, list) {
-		kernel_write(fp, &p->profile, sizeof(p->profile), &off);
+		if (kernel_write(fp, &p->profile, sizeof(p->profile), &off) != sizeof(p->profile)) {
+			pr_err("save_allow_list write profile failed.\n");
+			goto close_file;
+		}
 	}
 
 close_file:

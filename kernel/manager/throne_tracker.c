@@ -497,7 +497,9 @@ void track_throne(bool prune_only)
 	}
 #endif
 	// HACK: force cast prune_only to be a void *
-	kthread_run(throne_tracker_thread, (void *)prune_only, "kthread");
+	struct task_struct *t = kthread_run(throne_tracker_thread, (void *)prune_only, "kthread");
+	if (IS_ERR(t))
+		pr_err("throne_tracker: kthread_run failed: %ld\n", PTR_ERR(t));
 }
 
 void __init ksu_throne_tracker_init()
