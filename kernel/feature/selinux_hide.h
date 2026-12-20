@@ -96,7 +96,7 @@ static inline void ksu_selinux_hide_hazptr_free(struct ksu_hide_buf *old_ptr)
 			cpu_relax();
 	}
 
-	kfree(old_ptr);
+	kvfree(old_ptr);
 }
 
 static inline bool ksu_hide_entry_eq(const char *entry, const char *name)
@@ -140,7 +140,11 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 		size_t old_len = (ksu_hide_type_list) ? ksu_hide_type_list->len : 0;
 		size_t new_total_len = old_len + needed_len;
 
-		struct ksu_hide_buf *new_ptr = kmalloc(sizeof(*new_ptr) + new_total_len, GFP_KERNEL | __GFP_NOFAIL);
+		// grows with every rule, way past what NOFAIL can ask for
+		struct ksu_hide_buf *new_ptr = kvmalloc(sizeof(*new_ptr) + new_total_len, GFP_KERNEL);
+		if (!new_ptr)
+			return;
+
 		new_ptr->len = new_total_len;
 
 		if (ksu_hide_type_list && old_len > 0)
@@ -189,7 +193,11 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
 		size_t old_len = (ksu_hide_rule_list) ? ksu_hide_rule_list->len : 0;
 		size_t new_total_len = old_len + needed_len;
 
-		struct ksu_hide_buf *new_ptr = kmalloc(sizeof(*new_ptr) + new_total_len, GFP_KERNEL | __GFP_NOFAIL);
+		// grows with every rule, way past what NOFAIL can ask for
+		struct ksu_hide_buf *new_ptr = kvmalloc(sizeof(*new_ptr) + new_total_len, GFP_KERNEL);
+		if (!new_ptr)
+			return;
+
 		new_ptr->len = new_total_len;
 
 		if (ksu_hide_rule_list && old_len > 0)
