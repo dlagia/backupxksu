@@ -85,6 +85,26 @@ static noinline u32 ksym_get_latest_granting_inc(void)
 #define get_latest_granting_inc ksym_get_latest_granting_inc
 #endif
 
+/*
+ * HACK: readers spin on policy_rwlock with preemption disabled, so the writer
+ * can never be scheduled out. selinux ss allocates with GFP_KERNEL under us,
+ * PF_MEMALLOC keeps the page allocator from sleeping in reclaim.
+ */
+static unsigned int policy_write_lock(rwlock_t *lock)
+{
+	write_lock(lock);
+
+	unsigned int pflags = current->flags & PF_MEMALLOC;
+	current->flags |= PF_MEMALLOC;
+	return pflags;
+}
+
+static void policy_write_unlock(rwlock_t *lock, unsigned int pflags)
+{
+	current->flags = (current->flags & ~PF_MEMALLOC) | pflags;
+	write_unlock(lock);
+}
+
 #endif // < 5.10
 
 static int apply_kernelsu_rules_fn(void *ptr)
@@ -211,32 +231,12 @@ out_unlock:
 	if (!lock)
 		goto do_stop_machine;
 
-	/*
-	 * HACK: write_lock() is held with preempt enabled. DO NOT let the
-	 * task be migrated to any other CPU than the current CPU. And since
-	 * set_cpus_allowed_ptr() can sleep, use raw_smp_processor_id() to get
-	 * current CPU and bypass preemption checks.
-	 */
 	pr_info("%s: type: policy_rwlock \n", __func__);
-	cpumask_var_t saved_mask;
-	bool has_saved_mask = alloc_cpumask_var(&saved_mask, GFP_KERNEL);
-	if (has_saved_mask)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
-		cpumask_copy(saved_mask, current->cpus_ptr);
-#else
-		cpumask_copy(saved_mask, &current->cpus_allowed);
-#endif
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-	write_lock(lock);
-	preempt_enable();
+	unsigned int pflags = policy_write_lock(lock);
 
 	apply_kernelsu_rules_fn((void *)db);
 
-	preempt_disable();
-	write_unlock(lock);
-	set_cpus_allowed_ptr(current, has_saved_mask ? saved_mask : cpu_online_mask);
-	if (has_saved_mask)
-		free_cpumask_var(saved_mask);
+	policy_write_unlock(lock, pflags);
 	goto out_flush;
 
 do_stop_machine:
@@ -760,30 +760,15 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ctx.ctx_payload = (void *)payload;
 	ctx.ctx_data_len = (u64)data_len;
 
-	// HACK: lock is held with preempt enabled!
 	rwlock_t *lock = get_policy_rwlock();
 	if (!lock)
 		goto do_stop_machine;
 
-	cpumask_var_t saved_mask;
-	bool has_saved_mask = alloc_cpumask_var(&saved_mask, GFP_KERNEL);
-	if (has_saved_mask)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
-		cpumask_copy(saved_mask, current->cpus_ptr);
-#else
-		cpumask_copy(saved_mask, &current->cpus_allowed);
-#endif
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-	write_lock(lock);
-	preempt_enable();
+	unsigned int pflags = policy_write_lock(lock);
 
 	ret = handle_sepolicy_fn((void *)&ctx);
 
-	preempt_disable();
-	write_unlock(lock);
-	set_cpus_allowed_ptr(current, has_saved_mask ? saved_mask : cpu_online_mask);
-	if (has_saved_mask)
-		free_cpumask_var(saved_mask);
+	policy_write_unlock(lock, pflags);
 	goto out_done;
 
 do_stop_machine:
