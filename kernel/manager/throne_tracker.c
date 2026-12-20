@@ -40,7 +40,7 @@ struct uid_data {
 	char package[KSU_MAX_PACKAGE_NAME];
 };
 
-static noinline void crown_manager(const char *apk, struct list_head *uid_data)
+static noinline bool crown_manager(const char *apk, struct list_head *uid_data)
 {
 	struct list_head *list = (struct list_head *)uid_data;
 	struct uid_data *np;
@@ -51,28 +51,31 @@ static noinline void crown_manager(const char *apk, struct list_head *uid_data)
 
 	if (!last_slash || last_slash == apk) {
 		pr_err("crown_manager: invalid apk path: %s\n", apk);
-		return;
+		return false;
 	}
 	dir_len = (size_t)(last_slash - apk);
 	if (dir_len >= sizeof(dir)) {
 		pr_err("crown_manager: apk dir path too long: %s\n", apk);
-		return;
+		return false;
 	}
 	memcpy(dir, apk, dir_len);
 	dir[dir_len] = '\0';
 
 	if (get_pkg_from_apk_dir_path(pkg, dir) < 0) {
 		pr_err("crown_manager: failed to extract package from %s\n", apk);
-		return;
+		return false;
 	}
 
 	list_for_each_entry (np, list, list) {
 		if (strncmp(np->package, pkg, KSU_MAX_PACKAGE_NAME) == 0) {
 			pr_info("Crowning manager: %s uid=%d\n", np->package, np->uid);
 			ksu_set_manager_appid(np->uid);
-			break;
+			return true;
 		}
 	}
+
+	pr_err("crown_manager: %s not in packages.list yet\n", pkg);
+	return false;
 }
 
 struct data_path {
@@ -250,10 +253,14 @@ static noinline void search_manager(const char *path, int depth, struct list_hea
 				goto skip_iterate;
 			}
 
-			// Cache path and stop only after signature verification passes
+			// a cached path skips every later search, so cache it only once crowned
+			if (!crown_manager(candidate_path, uid_data)) {
+				candidate_path[0] = '\0';
+				goto skip_iterate;
+			}
+
 			strscpy(cached_manager_apk_path, candidate_path, sizeof(cached_manager_apk_path));
 			stop = 1;
-			crown_manager(candidate_path, uid_data);
 
 		skip_iterate:
 			list_del(&pos->list);
