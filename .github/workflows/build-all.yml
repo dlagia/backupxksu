@@ -2984,13 +2984,12 @@ jobs:
           test "$N_CLEAR" -ge 1 || { echo "ERROR: clear_state tidak melepas rule dari children"; exit 1; }
           echo "OK: clear_state melepas rule dari children"
 
-          # Tambalan NoMount di atas master v2.4.0 (950d2ca61). Tiap tambalan dilewati bila
+          # Tambalan NoMount di atas master v2.4.0 (cd1cc931b). Tiap tambalan dilewati bila
           # hulu sudah memuatnya; anchor yang berubah menghentikan build (audit ulang).
           #   - readdir: ref dir_node dan cek opaque di bawah RCU (UAF saat rule berganti);
           #     selalu lewat proxy, karena jalur cepat needs_proxy_count == 0 menampilkan
           #     berkas biasa yang ditimpa rule dua kali; frag getdents dan d_type anak virtual.
           #   - d_type rule dipakai sebagai jenis, bukan inode backing yang bisa sudah hilang.
-          #   - shmem_aops 4.14 tanpa .readpage: tmpfs tidak boleh lewat jalur baca langsung.
           #   - i_link pinjaman di-NULL-kan: shmem/debugfs 4.14 akan kfree() (double free).
           #   - kernfs (s_op tidak bisa dibajak): info inode virtual dilepas lewat d_iput,
           #     kalau tidak bocor dan kernfs_evict_inode() salah membaca i_private.
@@ -3084,12 +3083,6 @@ jobs:
                  "rule->flags || rule->d_type != DT_REG", [
               ("rule->flags || !S_ISREG(d_backing_inode(rule->r_path.dentry)->i_mode)",
                "rule->flags || rule->d_type != DT_REG", 2),
-          ])
-
-          tambal(C, "jalur baca langsung hanya bila mapping punya .readpage",
-                 "nm_is_direct_fs_supported(r_inode->i_sb) && r_inode->i_mapping->a_ops->readpage;", [
-              ("info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);",
-               "info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb) && r_inode->i_mapping->a_ops->readpage;"),
           ])
 
           tambal(C, "i_link pinjaman dilepas sebelum inode virtual dihancurkan",
