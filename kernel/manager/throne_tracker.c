@@ -311,8 +311,12 @@ static void throne_tracker_fn(bool prune_only)
 		ssize_t count = kernel_read(fp, &chr, sizeof(chr), &pos);
 		if (count < 0)
 			goto out;
-		if (!count)
+		if (!count) {
+			// cut off mid-line
+			if (pos != line_start)
+				partial = true;
 			break;
+		}
 		if (chr != '\n')
 			continue;
 
