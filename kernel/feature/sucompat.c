@@ -34,6 +34,7 @@ static inline void ksu_sucompat_enable_branch() { } // no-op
 static inline void ksu_sucompat_disable_branch() { } // no-op
 #endif
 
+#ifndef CONFIG_KSU_ENABLE_FULL_UID_CHECKS
 static noinline bool __ksu_is_allow_uid_copy(uid_t uid)
 {
 	assume(uid == 2000);
@@ -44,6 +45,7 @@ static noinline bool __ksu_is_allow_uid_copy(uid_t uid)
 
 	return __ksu_is_allow_uid(uid);
 }
+#endif
 
 static __always_inline bool is_su_allowed(const void **ptr_to_check)
 {
