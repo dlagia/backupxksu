@@ -306,24 +306,25 @@ static void throne_tracker_fn(bool prune_only)
 	loff_t pos = 0;
 	loff_t line_start = 0;
 	char buf[KSU_MAX_PACKAGE_NAME];
+	bool partial = false;
 	for (;;) {
 		ssize_t count = kernel_read(fp, &chr, sizeof(chr), &pos);
-		if (count != sizeof(chr))
+		if (count < 0)
+			goto out;
+		if (!count)
 			break;
 		if (chr != '\n')
 			continue;
 
-		count = kernel_read(fp, buf, sizeof(buf) - 1, &line_start);
-		if (count <= 0) {
-			break;
-		}
+		// stop at this newline, a short line must not borrow the next one's uid
+		count = kernel_read(fp, buf, min_t(size_t, pos - line_start, sizeof(buf) - 1), &line_start);
+		if (count <= 0)
+			goto out;
 		buf[count] = '\0';
 
 		struct uid_data *data = kzalloc(sizeof(struct uid_data), GFP_KERNEL);
-		if (!data) {
-			filp_close(fp, 0);
+		if (!data)
 			goto out;
-		}
 
 		char *tmp = buf;
 		const char *delim = " ";
@@ -332,22 +333,30 @@ static void throne_tracker_fn(bool prune_only)
 		if (!uid || !package) {
 			kfree(data);
 			pr_err("update_uid: package or uid is NULL!\n");
-			break;
+			goto bad_line;
 		}
 
 		u32 res;
 		if (kstrtou32(uid, 10, &res)) {
 			kfree(data);
 			pr_err("update_uid: uid parse err\n");
-			break;
+			goto bad_line;
 		}
 		data->uid = res;
 		strscpy(data->package, package, sizeof(data->package));
 		list_add_tail(&data->list, &uid_list);
 		// reset line start
 		line_start = pos;
+		continue;
+
+bad_line:
+		partial = true;
+		line_start = pos;
 	}
-	filp_close(fp, 0);
+
+	// system_server always writes entries, so an empty list is not a real one
+	if (list_empty(&uid_list))
+		goto out;
 
 	// now update uid list
 	struct uid_data *np;
@@ -412,9 +421,14 @@ static void throne_tracker_fn(bool prune_only)
 	}
 
 prune:
+	// a skipped line may belong to an allowed app, never prune against that
+	if (partial)
+		goto out;
+
 	// then prune the allowlist
 	ksu_prune_allowlist(is_uid_exist, &uid_list);
 out:
+	filp_close(fp, 0);
 	// free uid_list
 	list_for_each_entry_safe (np, n, &uid_list, list) {
 		list_del(&np->list);
