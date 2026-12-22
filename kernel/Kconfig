@@ -78,11 +78,11 @@ config KSU_HOSTSREDIRECT
 config KSU_ENABLE_FULL_UID_CHECKS
 	bool "perform full uid checks (reduced performance)"
 	depends on KSU
-	default n
+	default y
 	help
 	  Validate every non-root UID against the allowlist. When disabled, only shell (2000)
-	  is checked. Recommended for permissive selinux / seccomp disabled scenarios.
-	  Enable for extended security; keep disabled for performance.
+	  is checked and any other non-root task without seccomp (e.g. native daemons) gets
+	  root through su without a grant. Keep enabled unless you accept that.
 
 config KSU_THRONE_TRACKER_ALWAYS_THREADED
 	bool "Always run throne tracker in a kthread"
