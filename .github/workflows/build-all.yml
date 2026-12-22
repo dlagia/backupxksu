@@ -822,6 +822,82 @@ jobs:
                      "\t\tgoto out_copy_to_user;\n"
                      "\t}\n")
           NUL_TERM_LINE = "\tinfo.%s[sizeof(info.%s) - 1] = '\\0';\n"
+          OR_DUP_OLD = (
+              "\t\thash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, redirected_inode->i_ino) {\n"
+              "\t\t\tif (!strcmp(tmp_entry_redirected->info.target_pathname, info.redirected_pathname)) {\n"
+          )
+          OR_DUP_NEW = (
+              "\t\t/* the reverse entry of the replaced entry is keyed by its own old redirected inode */\n"
+              "\t\thash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, tmp_entry_target->redirected_ino) {\n"
+              "\t\t\tif (tmp_entry_redirected->reversed_lookup_only &&\n"
+              "\t\t\t\t!strcmp(tmp_entry_redirected->info.target_pathname, tmp_entry_target->info.redirected_pathname) &&\n"
+              "\t\t\t\t!strcmp(tmp_entry_redirected->info.redirected_pathname, tmp_entry_target->info.target_pathname)) {\n"
+          )
+          UIDF_KINDS = (("sus_path", "spuid"), ("priority", "gpsp"))
+          def uidf_fixes(kind, short):
+              lock = f"susfs_mutex_lock_{kind}_uid_filter"
+              bm = f"{kind}_uid_filter_bitmap"
+              strs = f"susfs_{kind}_app_strings"
+              run = f"susfs_{kind}_app_strings_running"
+              wk = f"susfs_{kind}_app_strings_worker"
+              pub = (f"\tmutex_lock(&{lock});\n"
+                     f"\told_bitmap = rcu_dereference_protected({bm}, lockdep_is_held(&{lock}));\n"
+                     f"\trcu_assign_pointer({bm}, new_bitmap);\n"
+                     "\tnew_bitmap = NULL;\n"
+                     f"\tmutex_unlock(&{lock});\n")
+              pub_new = pub.replace(
+                  f"\tmutex_lock(&{lock});\n",
+                  f"\tmutex_lock(&{lock});\n"
+                  "\t/* the setter stored other app names meanwhile: its bitmap is newer, keep it */\n"
+                  f"\tif ({strs}_gen != snap_gen) {{\n"
+                  f"\t\tmutex_unlock(&{lock});\n"
+                  "\t\tgoto out_restore_creds;\n"
+                  "\t}\n", 1)
+              decl = f"static char *{strs} = NULL;\n"
+              setr = f"\tkvfree({strs});\n\t{strs} = new_app_strings;\n"
+              snap = f"\tmutex_lock(&{lock});\n\tif ({strs}) {{\n"
+              return (
+                  ("generasi app strings", decl, decl + f"static unsigned long {strs}_gen; /* protected by {lock} */\n"),
+                  ("setter menaikkan generasi", setr, setr + f"\t{strs}_gen++;\n"),
+                  ("snapshot generasi", snap, f"\tmutex_lock(&{lock});\n\tsnap_gen = {strs}_gen;\n\tif ({strs}) {{\n"),
+                  ("publish snapshot basi", pub, pub_new),
+                  ("worker sekali jalan", f"static int {wk}(void *data) {{\n", f"static int {wk}_once(void *data) {{\n\tunsigned long snap_gen = 0;\n"),
+                  ("worker ulang bila ada perubahan",
+                   f"\tatomic_set(&{run}, 0);\n\n\treturn ret;\n}}\n",
+                   "\treturn ret;\n}\n\n"
+                   f"static int {wk}(void *data) {{\n"
+                   "\tint ret;\n\n"
+                   "\t/* 2 = another package change arrived while resolving: resolve once more */\n"
+                   "\tdo {\n"
+                   f"\t\tatomic_set(&{run}, 1);\n"
+                   f"\t\tret = {wk}_once(data);\n"
+                   f"\t}} while (atomic_cmpxchg(&{run}, 1, 0) != 1);\n"
+                   "\treturn ret;\n}\n"),
+                  ("tandai perubahan saat worker jalan",
+                   f"\tif (atomic_cmpxchg(&{run}, 0, 1))\n\t\treturn;\n",
+                   f"\tif (atomic_xchg(&{run}, 2))\n\t\treturn;\n"),
+              )
+          CMDL_OLD = (
+              "\tif (!fake_cmdline_or_bootconfig) {\n"
+              "\t\tfake_cmdline_or_bootconfig = (char *)kzalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);\n"
+              "\t\tif (!fake_cmdline_or_bootconfig) {\n"
+              "\t\t\tinfo->err = -ENOMEM;\n"
+              "\t\t\tgoto out_copy_to_user;\n"
+              "\t\t}\n"
+              "\t}\n"
+          )
+          CMDL_NEW = (
+              "\tif (!READ_ONCE(fake_cmdline_or_bootconfig)) {\n"
+              "\t\t/* two first callers may race here: keep only one buffer */\n"
+              "\t\tchar *buf = kzalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);\n"
+              "\t\tif (!buf) {\n"
+              "\t\t\tinfo->err = -ENOMEM;\n"
+              "\t\t\tgoto out_copy_to_user;\n"
+              "\t\t}\n"
+              "\t\tif (cmpxchg(&fake_cmdline_or_bootconfig, NULL, buf))\n"
+              "\t\t\tkfree(buf);\n"
+              "\t}\n"
+          )
           NUL_TERM_SITES = (
               ("st_susfs_sus_path", 2, ("target_pathname",)),
               ("st_susfs_sus_kstat", 2, ("target_pathname",)),
@@ -1432,6 +1508,37 @@ jobs:
                   s = s.replace(blk, blk + term)
                   print(f"susfs.c: {st} memaksa NUL pada {', '.join(fields)} ({n}x)")
                   changed = True
+              # 8. open_redirect: re-add target dengan redirect lain mencari entri reverse lama memakai
+              #    inode & path redirect BARU, jadi entri reverse lama tertinggal di hash selamanya
+              #    (bocor memori + readlink/maps file redirect lama tetap dipalsukan ke target).
+              if OR_DUP_NEW not in s:
+                  need(s, OR_DUP_OLD, 'fs/susfs.c', 'open_redirect dup reverse entry')
+                  s = s.replace(OR_DUP_OLD, OR_DUP_NEW, 1)
+                  print("susfs.c: open_redirect menghapus entri reverse milik entri yang diganti")
+                  changed = True
+              # 9. Worker uid filter: (a) jangan menimpa bitmap setter yang lebih baru dengan hasil
+              #    snapshot lama; (b) perubahan paket saat worker berjalan dulu dibuang (cmpxchg 0->1),
+              #    sekarang ditandai 2 lalu worker resolve sekali lagi.
+              for kind, short in UIDF_KINDS:
+                  for lbl, o, n in uidf_fixes(kind, short):
+                      if n in s:
+                          continue
+                      need(s, o, 'fs/susfs.c', f'{kind} {lbl}')
+                      s = s.replace(o, n, 1)
+                      print(f"susfs.c: {kind} uid filter {lbl}")
+                      changed = True
+              # 10. cmdline/bootconfig: dua pemanggil pertama bersamaan sama-sama kzalloc, satu bocor.
+              if CMDL_NEW not in s:
+                  need(s, CMDL_OLD, 'fs/susfs.c', 'cmdline buffer first alloc')
+                  s = s.replace(CMDL_OLD, CMDL_NEW, 1)
+                  print("susfs.c: buffer cmdline/bootconfig dipasang via cmpxchg")
+                  changed = True
+              # 11. spoofed_size bertipe long long: cabang < 6.1 mencetak '%u' (-Wformat, nilai log terpotong).
+              if "spoofed_size: '%u'" in s:
+                  need(s, "spoofed_size: '%u'", 'fs/susfs.c', 'spoofed_size format', n=2)
+                  s = s.replace("spoofed_size: '%u'", "spoofed_size: '%llu'")
+                  print("susfs.c: format spoofed_size -> %llu")
+                  changed = True
               return s if changed else None
 
           def fix_avc_leak(s):
@@ -1859,6 +1966,13 @@ jobs:
               err.append("fs/susfs.c susfs_is_priority_uid_filtered tanpa rcu_read_lock")
           if su.count("entry->target_ino ==") < 9:
               err.append("fs/susfs.c belum cek entry->target_ino pada semua 9 hash lookup")
+          if "node, tmp_entry_target->redirected_ino) {" not in su:
+              err.append("fs/susfs.c open_redirect masih meninggalkan entri reverse lama")
+          for _k in ("sus_path", "priority"):
+              if f"susfs_{_k}_app_strings_gen != snap_gen" not in su or f"atomic_xchg(&susfs_{_k}_app_strings_running, 2)" not in su:
+                  err.append(f"fs/susfs.c worker uid filter {_k} belum anti-basi/anti-hilang")
+          if "cmpxchg(&fake_cmdline_or_bootconfig, NULL, buf)" not in su:
+              err.append("fs/susfs.c buffer cmdline/bootconfig belum dipasang atomik")
           if "for (retry = 0; retry < 30; retry++)" not in su:
               err.append("fs/susfs.c susfs_sdcard_monitor_fn belum punya retry/disable fallback")
           nm = rd('fs/namei.c')
