@@ -83,11 +83,9 @@ pub fn insmod(module: &Path, params: &[String]) -> Result<()> {
 
 /// Get mark status for a process
 pub fn mark_get(pid: i32) -> Result<()> {
+    // The kernel only reports per-task status; pid 0 has no task and fails with ESRCH
+    ensure!(pid > 0, "Please specify a pid to get its mark status");
     let result = ksucalls::mark_get(pid)?;
-    if pid == 0 {
-        println!("Total marked processes: {result}");
-        return Ok(());
-    }
     println!(
         "Process {pid} mark status: {}",
         if result != 0 { "marked" } else { "unmarked" }
