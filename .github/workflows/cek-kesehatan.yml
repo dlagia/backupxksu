@@ -4,8 +4,9 @@
 # Dirancang supaya pemilik repo bisa memverifikasi sendiri kesehatan seluruh
 # sistem (pins.env, semua workflow, sertifikat kunci rilis manager vs
 # apk_sign.c, UAPI v7, KSU_VERSION, regex update Downloader.kt, dry-run patch
-# Najip 0002 + SELinux timing terhadap kernel/, kelengkapan arsip-sumber, dan
-# kelengkapan rilis Latest) dalam ~15 detik tanpa perlu bantuan AI.
+# Najip 0002 + SELinux timing terhadap kernel/, kelengkapan arsip-sumber,
+# kelengkapan rilis Latest, advisory RustSec Cargo.lock) dalam ~30 detik
+# tanpa perlu bantuan AI.
 # ============================================================
 name: Audit & Cek Kesehatan Mandiri
 
@@ -330,3 +331,17 @@ jobs:
           if failed:
               sys.exit(1)
           AUDIT_PY
+
+      # Biner rilis resmi rustsec (dipin versi + sha256), tanpa action pihak ketiga.
+      - name: Audit dependensi Rust (cargo audit, RustSec)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          V=v0.23.0
+          D=cargo-audit-x86_64-unknown-linux-gnu-$V
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$D.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/$V/$D.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/$D.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$D.tgz" -C "$RUNNER_TEMP"
+          # Gagal hanya pada vulnerability; unmaintained/yanked tampil sebagai warning.
+          "$RUNNER_TEMP/$D/cargo-audit" audit
