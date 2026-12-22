@@ -390,6 +390,19 @@ install_module() {
   MODNAME=$(grep_prop name "$TMPDIR/module.prop")
   MODAUTH=$(grep_prop author "$TMPDIR/module.prop")
   [ -z "$MODID" ] && abort "! Invalid module id!"
+  # Same rule as ksud validate_module_id: ^[a-zA-Z][a-zA-Z0-9._-]+$
+  case "$MODID" in
+    [a-zA-Z]?*) ;;
+    *) abort "! Invalid module id: $MODID" ;;
+  esac
+  case "$MODID" in
+    *[!a-zA-Z0-9._-]*) abort "! Invalid module id: $MODID" ;;
+  esac
+  # ksud parses module.prop as Java properties; a duplicated or oddly formatted id
+  # line must not make this script install over another module
+  if [ -n "$KSU_MODULE" ] && [ "$MODID" != "$KSU_MODULE" ]; then
+    abort "! module.prop id ($MODID) does not match ksud ($KSU_MODULE)"
+  fi
   MODPATH="$MODULEROOT/$MODID"
 
   # Check managed features
