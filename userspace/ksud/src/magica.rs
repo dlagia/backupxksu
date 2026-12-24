@@ -149,12 +149,7 @@ fn connect_to_device(port: u16) -> Result<ADBTcpDevice> {
 }
 
 pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
-    enable_adb_root(port)?;
-
-    let mut device = connect_to_device(port)?;
-
-    let self_path = std::env::current_exe().context("Failed to get self exe path")?;
-
+    // Check before adb is opened: only late-load closes it again
     anyhow::ensure!(
         !package_name.is_empty()
             && package_name
@@ -162,6 +157,13 @@ pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_'),
         "Invalid package name: {package_name}"
     );
+
+    enable_adb_root(port)?;
+
+    let mut device = connect_to_device(port)?;
+
+    let self_path = std::env::current_exe().context("Failed to get self exe path")?;
+
     let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let self_quoted = shell_quote(&self_path.to_string_lossy());
     let pkg_quoted = shell_quote(package_name);
