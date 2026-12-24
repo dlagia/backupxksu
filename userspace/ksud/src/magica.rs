@@ -6,6 +6,12 @@ use prop_rs_android::resetprop::ResetProp;
 use prop_rs_android::sys_prop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crate::utils::getprop;
+
+/// How long late-load may take to close adb again: its stage scripts share 35s
+const LATE_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 const fn resetprop() -> ResetProp {
     ResetProp {
@@ -99,6 +105,13 @@ fn set_adb_props(debuggable: &str, adb_secure: &str, adb_root: &str, port: &str)
     Ok(())
 }
 
+/// Close adb again when late-load, which normally does it, never ran
+fn restore_adb_props() {
+    if let Err(e) = set_adb_props("0", "1", "0", "0") {
+        error!("Failed to restore adb properties: {e:?}");
+    }
+}
+
 pub fn disable_adb_root() -> Result<()> {
     // We have full root now, no need to chmod
     sys_prop::init().context("Failed to initialize system property API")?;
@@ -133,7 +146,7 @@ fn connect_to_device(port: u16) -> Result<ADBTcpDevice> {
     const MAX_RETRIES: u32 = 30;
     for attempt in 1..=MAX_RETRIES {
         info!("Waiting for adbd to restart... (attempt {attempt}/{MAX_RETRIES})");
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
 
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         info!("Connecting to ADB device at {addr}");
@@ -164,10 +177,7 @@ pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
     let mut device = match connected {
         Ok(device) => device,
         Err(e) => {
-            // late-load never ran, so nothing else closes adb again
-            if let Err(e) = set_adb_props("0", "1", "0", "0") {
-                error!("Failed to restore adb properties: {e:?}");
-            }
+            restore_adb_props();
             return Err(e);
         }
     };
@@ -195,6 +205,16 @@ pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
     }
     if !stderr.is_empty() {
         info!("stderr: {}", String::from_utf8_lossy(&stderr));
+    }
+
+    // late-load detaches from the shell, so only the property tells whether it finished
+    let deadline = Instant::now() + LATE_LOAD_TIMEOUT;
+    while getprop("ro.adb.secure").as_deref() != Some("1") {
+        if Instant::now() >= deadline {
+            restore_adb_props();
+            bail!("late-load did not close adb within {LATE_LOAD_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     Ok(())
