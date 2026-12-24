@@ -8,7 +8,7 @@ display_usage() {
     echo "  --cleanup:              Cleans up previous modifications made by the script."
     echo "  <commit-or-tag>:        Sets up or updates the KernelSU to specified tag or commit."
     echo "  -h, --help:             Displays this usage information."
-    echo "  (no args):              Sets up or updates the KernelSU environment to the latest tagged version."
+    echo "  (no args):              Sets up or updates the KernelSU environment to the latest final branch."
 }
 
 initialize_variables() {
@@ -42,13 +42,9 @@ setup_kernelsu() {
     test -d "$GKI_ROOT/KernelSU" || git clone https://github.com/dlagia/backupxksu KernelSU && echo "[+] Repository cloned."
     cd "$GKI_ROOT/KernelSU"
     git stash && echo "[-] Stashed current changes."
-    if [ "$(git status | grep -Eo 'v[0-9]+(\.[0-9]+)*' | head -n1)" ]; then
-        git checkout final && echo "[-] Switched to final branch."
-    fi
+    git checkout final && echo "[-] Switched to final branch."
     git pull && echo "[+] Repository updated."
-    if [ -z "${1-}" ]; then
-        git checkout "$(git describe --abbrev=0 --tags --match "v*")" && echo "[-] Checked out latest tag."
-    else
+    if [ -n "${1-}" ]; then
         git checkout "$1" && echo "[-] Checked out $1." || echo "[-] Checkout default branch"
     fi
     cd "$DRIVER_DIR"

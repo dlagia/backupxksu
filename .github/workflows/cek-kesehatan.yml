@@ -202,7 +202,6 @@ jobs:
           for fchk, pat in (
               ("manager/build.gradle.kts", '"--match", "v*"'),
               ("userspace/ksud/build.rs", '"--match", "v*"'),
-              ("kernel/setup.sh", '--match "v*"'),
           ):
               if pat not in open(fchk, encoding="utf-8").read():
                   sync_errs.append(f"{fchk} belum memakai --match v*")
