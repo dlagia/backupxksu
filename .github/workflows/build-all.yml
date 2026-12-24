@@ -833,8 +833,29 @@ jobs:
               "\t\t\t\t!strcmp(tmp_entry_redirected->info.target_pathname, tmp_entry_target->info.redirected_pathname) &&\n"
               "\t\t\t\t!strcmp(tmp_entry_redirected->info.redirected_pathname, tmp_entry_target->info.target_pathname)) {\n"
           )
-          UIDF_KINDS = (("sus_path", "spuid"), ("priority", "gpsp"))
-          def uidf_fixes(kind, short):
+          OR_ADD = (
+              "\t\thash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_target->node, new_entry_target->target_ino);\n"
+              "\t\thash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_redirected->node, new_entry_redirected->target_ino);\n"
+          )
+          OR_MARK = (
+              "\t\t// we need to mark both target and redirected path inode just for spoofing readlink as well\n"
+              "\t\tset_bit(AS_FLAGS_OPEN_REDIRECT, &redirected_inode->i_mapping->flags);\n"
+              "\t\tset_bit(AS_FLAGS_OPEN_REDIRECT, &target_inode->i_mapping->flags);\n"
+          )
+          OR_SWAP = OR_MARK + (
+              "\t\thash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_redirected->node, new_entry_redirected->target_ino);\n"
+              "\t\t/* same bucket: replaced atomically, so an opener never gets the real target */\n"
+              "\t\thlist_replace_rcu(&tmp_entry_target->node, &new_entry_target->node);\n"
+              "\t\tif (is_second_dup_found)\n"
+              "\t\t\thash_del_rcu(&tmp_entry_redirected->node);\n"
+          )
+          OR_EARLY_DEL = ("\t\t\thash_del_rcu(&tmp_entry_target->node);\n\t\t\tbreak;\n",
+                          "\t\t\t\thash_del_rcu(&tmp_entry_redirected->node);\n\t\t\t\tbreak;\n")
+          KSTAT_DEL = "\t\t\thash_del_rcu(&tmp_entry->node);\n"
+          KSTAT_ADD = "\t\t\thash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);\n"
+          KSTAT_SWAP = "\t\t\thlist_replace_rcu(&tmp_entry->node, &new_entry->node);\n"
+          UIDF_KINDS = ("sus_path", "priority")
+          def uidf_fixes(kind):
               lock = f"susfs_mutex_lock_{kind}_uid_filter"
               bm = f"{kind}_uid_filter_bitmap"
               strs = f"susfs_{kind}_app_strings"
@@ -856,9 +877,20 @@ jobs:
               decl = f"static char *{strs} = NULL;\n"
               setr = f"\tkvfree({strs});\n\t{strs} = new_app_strings;\n"
               snap = f"\tmutex_lock(&{lock});\n\tif ({strs}) {{\n"
+              resolve = f"\terr = susfs_parse_{kind}_app_names(info->app_strings, new_bitmap->bits, true);\n"
+              restore = "\n\tsusfs_restore_creds(orig_cred);\n\torig_cred = NULL;\n\n"
+              fail = "\tif (err)\n\t\tgoto out_free_new_bitmap;\n"
+              fail_new = f"\tif (err) {{\n\t\tmutex_unlock(&{lock});\n\t\tgoto out_free_new_bitmap;\n\t}}\n"
+              end = "never access a freed bitmap.\n\t" + ("*/\n" if kind == "sus_path" else " */\n")
+              load = f"\told_bitmap = rcu_dereference_protected({bm},"
               return (
                   ("generasi app strings", decl, decl + f"static unsigned long {strs}_gen; /* protected by {lock} */\n"),
                   ("setter menaikkan generasi", setr, setr + f"\t{strs}_gen++;\n"),
+                  # a package change while the setter resolves has to wait, else its worker
+                  # finishes first and the setter publishes the old uids for good
+                  ("setter resolve di dalam lock", resolve + restore + fail,
+                   f"\tmutex_lock(&{lock});\n" + resolve + restore + fail_new),
+                  ("setter publish di lock yang sama", end + f"\tmutex_lock(&{lock});\n" + load, end + load),
                   ("snapshot generasi", snap, f"\tmutex_lock(&{lock});\n\tsnap_gen = {strs}_gen;\n\tif ({strs}) {{\n"),
                   ("publish snapshot basi", pub, pub_new),
                   ("worker sekali jalan", f"static int {wk}(void *data) {{\n", f"static int {wk}_once(void *data) {{\n\tunsigned long snap_gen = 0;\n"),
@@ -1516,11 +1548,27 @@ jobs:
                   s = s.replace(OR_DUP_OLD, OR_DUP_NEW, 1)
                   print("susfs.c: open_redirect menghapus entri reverse milik entri yang diganti")
                   changed = True
+              #    Entri lama juga dilepas sebelum yang baru dipasang: di sela itu app membuka file asli.
+              if OR_SWAP not in s:
+                  need(s, OR_ADD + OR_MARK, 'fs/susfs.c', 'open_redirect swap')
+                  for o in OR_EARLY_DEL:
+                      need(s, o, 'fs/susfs.c', 'open_redirect early del')
+                      s = s.replace(o, o.split("\n", 1)[1], 1)
+                  s = s.replace(OR_ADD + OR_MARK, OR_SWAP, 1)
+                  print("susfs.c: open_redirect memasang entri baru sebelum melepas yang lama")
+                  changed = True
+              if KSTAT_DEL + KSTAT_ADD in s:
+                  need(s, KSTAT_DEL + KSTAT_ADD, 'fs/susfs.c', 'sus_kstat swap', n=2)
+                  # add: satu bucket; update: target_ino baru, bisa beda bucket
+                  s = s.replace(KSTAT_DEL + KSTAT_ADD, KSTAT_SWAP, 1)
+                  s = s.replace(KSTAT_DEL + KSTAT_ADD, KSTAT_ADD + KSTAT_DEL, 1)
+                  print("susfs.c: sus_kstat memasang entri baru sebelum melepas yang lama (2x)")
+                  changed = True
               # 9. Worker uid filter: (a) jangan menimpa bitmap setter yang lebih baru dengan hasil
               #    snapshot lama; (b) perubahan paket saat worker berjalan dulu dibuang (cmpxchg 0->1),
               #    sekarang ditandai 2 lalu worker resolve sekali lagi.
-              for kind, short in UIDF_KINDS:
-                  for lbl, o, n in uidf_fixes(kind, short):
+              for kind in UIDF_KINDS:
+                  for lbl, o, n in uidf_fixes(kind):
                       if n in s:
                           continue
                       need(s, o, 'fs/susfs.c', f'{kind} {lbl}')
@@ -1968,9 +2016,13 @@ jobs:
               err.append("fs/susfs.c belum cek entry->target_ino pada semua 9 hash lookup")
           if "node, tmp_entry_target->redirected_ino) {" not in su:
               err.append("fs/susfs.c open_redirect masih meninggalkan entri reverse lama")
+          if OR_SWAP not in su or KSTAT_SWAP not in su or KSTAT_ADD + KSTAT_DEL not in su:
+              err.append("fs/susfs.c melepas entri open_redirect/sus_kstat lama sebelum memasang yang baru")
           for _k in ("sus_path", "priority"):
               if f"susfs_{_k}_app_strings_gen != snap_gen" not in su or f"atomic_xchg(&susfs_{_k}_app_strings_running, 2)" not in su:
                   err.append(f"fs/susfs.c worker uid filter {_k} belum anti-basi/anti-hilang")
+              if f"\tmutex_lock(&susfs_mutex_lock_{_k}_uid_filter);\n\terr = susfs_parse_{_k}_app_names(" not in su:
+                  err.append(f"fs/susfs.c setter uid filter {_k} me-resolve uid di luar lock")
           if "cmpxchg(&fake_cmdline_or_bootconfig, NULL, buf)" not in su:
               err.append("fs/susfs.c buffer cmdline/bootconfig belum dipasang atomik")
           if "for (retry = 0; retry < 30; retry++)" not in su:
