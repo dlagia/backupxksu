@@ -1874,39 +1874,132 @@ jobs:
                   print("namei.c: generic_readlink & vfs_readlink return byte count diperbaiki")
               return s if changed else None
 
+          # Daftar folder: patch asli mencari inode lewat ino dari filldir. Di FUSE (/storage/emulated) dan overlayfs
+          # itu ino berkas lower, dan sdcardfs belum tentu punya inode-nya, jadi nama tersembunyi tetap muncul di ls.
+          # Pakai satu helper di fs/susfs.c yang juga melihat dentry atau inode lower. buf->error = 0 saat entri
+          # disembunyikan, agar getdents mengembalikan 0 (EOF), bukan -EINVAL.
+          RD_VAR = (
+              "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+              "\tstruct inode *inode;\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+          )
+          RD_HOOK = re.compile(
+              r"\tinode = ilookup\(buf->sb, ino\);\n"
+              r"\tif \(!inode\) \{\n"
+              r"\t\tgoto orig_flow;\n"
+              r"\t\}\n"
+              r"\tif \(susfs_is_inode_sus_path\(inode\)\) \{\n"
+              r"\t\tiput\(inode\);\n"
+              r"\t\treturn 0;\n"
+              r"\t\}\n"
+              r"\tiput\(inode\);\n"
+              r"orig_flow:\n"
+              r"(#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n)(\tdirent = buf->current_dir;\n)?"
+          )
+          RD_EXT_OLD = "extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n"
+          RD_EXT_NEW = "extern bool susfs_is_dirent_sus_path(struct dentry *dir, const char *name, int namlen, u64 ino);\n"
+          RD_CALL = "\tif (susfs_is_dirent_sus_path(buf->dir, name, namlen, ino)) {\n"
           def fix_readdir(s):
-              # filldir, filldir64, compat_filldir (diikuti 'dirent = buf->current_dir;', bukan compat_fillonedir):
-              # bersihkan buf->error = 0 saat SUS_PATH menyembunyikan entri agar mengembalikan 0 (EOF), bukan -EINVAL.
-              old = (
-                  "\tif (susfs_is_inode_sus_path(inode)) {\n"
-                  "\t\tiput(inode);\n"
-                  "\t\treturn 0;\n"
-                  "\t}\n"
-                  "\tiput(inode);\n"
-                  "orig_flow:\n"
-                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
-                  "\tdirent = buf->current_dir;\n"
-              )
-              new = (
-                  "\tif (susfs_is_inode_sus_path(inode)) {\n"
-                  "\t\tiput(inode);\n"
-                  "\t\tbuf->error = 0;\n"
-                  "\t\treturn 0;\n"
-                  "\t}\n"
-                  "\tiput(inode);\n"
-                  "orig_flow:\n"
-                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
-                  "\tdirent = buf->current_dir;\n"
-              )
-              if s.count(new) == 3:
+              if s.count(RD_CALL) == 5:
                   return None
-              need(s, old, 'fs/readdir.c', 'filldir/filldir64/compat_filldir SUS_PATH buf->error', n=3)
-              print("readdir.c: 3 fungsi filldir* membersihkan buf->error = 0 saat entri SUS_PATH disembunyikan")
-              return s.replace(old, new)
+              need(s, RD_EXT_OLD, 'fs/readdir.c', 'extern susfs_is_inode_sus_path')
+              need(s, RD_VAR, 'fs/readdir.c', 'variabel inode filldir', n=5)
+              need(s, "\tstruct super_block *sb;\n", 'fs/readdir.c', 'buf->sb', n=5)
+              need(s, "\tbuf.sb = f.file->f_inode->i_sb;\n", 'fs/readdir.c', 'isi buf.sb', n=5)
+              s, n = RD_HOOK.subn(lambda m: RD_CALL + ("\t\tbuf->error = 0;\n" if m[2] else "") +
+                                  "\t\treturn 0;\n\t}\n" + m[1] + (m[2] or ""), s)
+              if n != 5:
+                  sys.exit("susfs-fix: hook SUS_PATH filldir ketemu %d kali (harus 5) di fs/readdir.c" % n)
+              print("readdir.c: 5 filldir memakai susfs_is_dirent_sus_path (FUSE, overlayfs, sdcardfs ikut tersembunyi)")
+              return (s.replace(RD_EXT_OLD, RD_EXT_NEW, 1).replace(RD_VAR, "")
+                       .replace("\tstruct super_block *sb;\n", "\tstruct dentry *dir;\n")
+                       .replace("\tbuf.sb = f.file->f_inode->i_sb;\n", "\tbuf.dir = f.file->f_path.dentry;\n"))
+          DIRENT_OLD = (
+              "/*****************************************/\n"
+              "/* sus_path uid filter (bitmap)          */\n"
+          )
+          DIRENT_NEW = (
+              "#if IS_ENABLED(CONFIG_SDCARD_FS)\n"
+              "/* the owner app is only known once sdcardfs has the inode, hide the entry until then */\n"
+              "static bool susfs_is_sdcardfs_dirent_sus_path(struct super_block *sb, u64 ino) {\n"
+              "\tuid_t uid = current_uid().val % 100000;\n"
+              "\tstruct inode *lower;\n"
+              "\tbool hide;\n"
+              "\n"
+              "\tif (uid < 10000 || sb->s_magic != SDCARDFS_SUPER_MAGIC)\n"
+              "\t\treturn false;\n"
+              "\tlower = ilookup(sdcardfs_lower_super(sb), ino);\n"
+              "\tif (!lower)\n"
+              "\t\treturn false;\n"
+              "\thide = susfs_is_sdcardfs_lower_sus_path(lower) && !susfs_is_uid_allowed_for_sus_path(uid);\n"
+              "\tiput(lower);\n"
+              "\treturn hide;\n"
+              "}\n"
+              "#else\n"
+              "static inline bool susfs_is_sdcardfs_dirent_sus_path(struct super_block *sb, u64 ino) { return false; }\n"
+              "#endif\n"
+              "\n"
+              "/*\n"
+              " * A listing only carries the name and an ino. On fuse and overlayfs that is the\n"
+              " * ino of the lower file, and sdcardfs may not have looked the file up yet: the\n"
+              " * inode cache finds nothing there, so ask the dentry or the lower inode.\n"
+              " */\n"
+              "bool susfs_is_dirent_sus_path(struct dentry *dir, const char *name, int namlen, u64 ino) {\n"
+              "\tstruct super_block *sb = dir->d_sb;\n"
+              "\tstruct qstr qname = QSTR_INIT(name, namlen);\n"
+              "\tstruct inode *inode = ilookup(sb, ino);\n"
+              "\tstruct dentry *dentry;\n"
+              "\tbool hide = false;\n"
+              "\n"
+              "\tif (inode) {\n"
+              "\t\thide = susfs_is_inode_sus_path(inode);\n"
+              "\t\tiput(inode);\n"
+              "\t}\n"
+              "\tif (hide)\n"
+              "\t\treturn true;\n"
+              "\n"
+              "\tif (sb->s_magic != FUSE_SUPER_MAGIC && sb->s_magic != OVERLAYFS_SUPER_MAGIC)\n"
+              "\t\treturn !inode && susfs_is_sdcardfs_dirent_sus_path(sb, ino);\n"
+              "\n"
+              "\tdentry = d_hash_and_lookup(dir, &qname);\n"
+              "\tif (IS_ERR_OR_NULL(dentry))\n"
+              "\t\treturn false;\n"
+              "\tinode = d_inode(dentry);\n"
+              "\thide = inode && susfs_is_inode_sus_path(inode);\n"
+              "\tdput(dentry);\n"
+              "\treturn hide;\n"
+              "}\n"
+              "\n"
+          ) + DIRENT_OLD
+          # Berkas yang ditandai lewat /data/media hanya punya SUS_PATH di inode lower: sdcardfs harus ikut melihatnya.
+          SDC_DOC = "/* Returns true if it handled the inode (a sdcardfs one), the answer is in *hide. */\n"
+          SDC_FN = (
+              "/* marked through sdcardfs or directly on the lower fs (/data/media) */\n"
+              "static inline bool susfs_is_sdcardfs_lower_sus_path(struct inode *lower) {\n"
+              "\treturn lower && lower->i_mapping &&\n"
+              "\t\t(lower->i_mapping->flags & (BIT(AS_FLAGS_SUS_PATH) | BIT(AS_FLAGS_SUS_PATH_SDCARDFS)));\n"
+              "}\n"
+              "\n"
+          ) + SDC_DOC
+          SDC_OLD = (
+              "\t\t(!lower || !lower->i_mapping ||\n"
+              "\t\t !test_bit(AS_FLAGS_SUS_PATH_SDCARDFS, &lower->i_mapping->flags)))\n"
+          )
+          SDC_NEW = "\t\t!susfs_is_sdcardfs_lower_sus_path(lower))\n"
+          def fix_dirent(s):
+              if DIRENT_NEW in s:
+                  return None
+              need(s, DIRENT_OLD, 'fs/susfs.c', 'kepala bagian sus_path uid filter')
+              need(s, SDC_DOC, 'fs/susfs.c', 'susfs_is_sdcardfs_inode_sus_path')
+              need(s, SDC_OLD, 'fs/susfs.c', 'cek tanda inode lower sdcardfs')
+              s = s.replace(SDC_DOC, SDC_FN, 1).replace(SDC_OLD, SDC_NEW, 1)
+              print("susfs.c: susfs_is_dirent_sus_path untuk daftar folder")
+              return s.replace(DIRENT_OLD, DIRENT_NEW, 1)
 
           rw('fs/stat.c', fix_stat)
           rw('fs/statfs.c', fix_statfs)
           rw('fs/susfs.c', fix_susfs)
+          rw('fs/susfs.c', fix_dirent)
           rw('fs/namei.c', fix_namei)
           rw('fs/readdir.c', fix_readdir)
           rw('fs/proc/fd.c', fix_fd)
@@ -1996,17 +2089,28 @@ jobs:
           # menganggur, tandanya ikut hilang, dan berkas tampil lagi (sus_path, sus_map, sus_kstat,
           # open_redirect di ext4/f2fs). Lewati inode bertanda; tanpa referensi, jadi unmount dan
           # penghapusan berkas tetap membuangnya.
-          LRU_INC_OLD = '#include "internal.h"\n'
-          LRU_INC_NEW = LRU_INC_OLD + (
+          KEEP_OLD = "extern struct dentry *d_alloc_cursor(struct dentry *);\n"
+          KEEP_NEW = KEEP_OLD + (
+              "\n"
               "#ifdef CONFIG_KSU_SUSFS\n"
+              "#include <linux/magic.h>\n"
               "#include <linux/susfs_def.h>\n"
               "\n"
-              "/* the marks are lost with the inode, reclaim would expose the file again */\n"
               "#define SUSFS_INODE_MARKS (BIT(AS_FLAGS_SUS_PATH) | BIT(AS_FLAGS_SUS_KSTAT) | \\\n"
               "\t\t\t   BIT(AS_FLAGS_OPEN_REDIRECT) | BIT(AS_FLAGS_SUS_MAP) | \\\n"
               "\t\t\t   BIT(AS_FLAGS_SUS_PATH_SDCARDFS))\n"
+              "\n"
+              "/*\n"
+              " * The marks are lost with the inode, dropping an idle one would expose the file\n"
+              " * again. Not for sdcardfs: it pins the lower file, which has a mark of its own.\n"
+              " */\n"
+              "static inline bool susfs_keep_inode(struct inode *inode)\n"
+              "{\n"
+              "\treturn (inode->i_data.flags & SUSFS_INODE_MARKS) &&\n"
+              "\t       inode->i_sb->s_magic != SDCARDFS_SUPER_MAGIC;\n"
+              "}\n"
               "#else\n"
-              "#define SUSFS_INODE_MARKS 0\n"
+              "static inline bool susfs_keep_inode(struct inode *inode) { return false; }\n"
               "#endif // #ifdef CONFIG_KSU_SUSFS\n"
           )
           LRU_OLD = (
@@ -2017,15 +2121,108 @@ jobs:
           LRU_NEW = LRU_OLD.replace(
               "~I_REFERENCED)) {\n",
               "~I_REFERENCED) ||\n"
-              "\t    (inode->i_data.flags & SUSFS_INODE_MARKS)) {\n", 1)
+              "\t    susfs_keep_inode(inode)) {\n", 1)
+          # FUSE (/storage/emulated) memakai generic_delete_inode: inode dibuang bersama dentry terakhirnya,
+          # termasuk saat MediaProvider menolak lookup satu app. Simpan inode bertanda yang masih di hash;
+          # FORGET baru dikirim saat evict, jadi nodeid tetap sah dan lookup berikutnya menemukan inode ini.
+          IPUT_OLD = (
+              "\t\tdrop = op->drop_inode(inode);\n"
+              "\telse\n"
+              "\t\tdrop = generic_drop_inode(inode);\n"
+              "\n"
+          )
+          IPUT_NEW = IPUT_OLD + (
+              "\t/* fuse and overlayfs drop every idle inode, keep the marked ones cached */\n"
+              "\tif (op->drop_inode == generic_delete_inode && susfs_keep_inode(inode) &&\n"
+              "\t    (sb->s_flags & MS_ACTIVE))\n"
+              "\t\tdrop = generic_drop_inode(inode);\n"
+              "\n"
+          )
           def fix_inode(s):
-              if LRU_NEW in s:
+              if LRU_NEW in s and IPUT_NEW in s:
                   return None
-              need(s, LRU_INC_OLD, 'fs/inode.c', 'include internal.h')
               need(s, LRU_OLD, 'fs/inode.c', 'inode_lru_isolate')
-              print("inode.c: inode bertanda SUSFS tidak dibuang shrinker")
-              return s.replace(LRU_INC_OLD, LRU_INC_NEW, 1).replace(LRU_OLD, LRU_NEW, 1)
+              need(s, IPUT_OLD, 'fs/inode.c', 'iput_final')
+              print("inode.c: inode bertanda SUSFS tidak dibuang shrinker maupun iput terakhir")
+              return s.replace(LRU_OLD, LRU_NEW, 1).replace(IPUT_OLD, IPUT_NEW, 1)
+          # Inode overlayfs yang hanya ada di lower tidak masuk hash, jadi hanya dentry-nya yang bisa menahannya.
+          # susfs_is_dirent_sus_path() juga mencari lewat dentry di FUSE dan overlayfs.
+          DLRU_OLD = (
+              "\tif (dentry->d_lockref.count) {\n"
+              "\t\td_lru_isolate(lru, dentry);\n"
+              "\t\tspin_unlock(&dentry->d_lock);\n"
+              "\t\treturn LRU_REMOVED;\n"
+              "\t}\n"
+              "\n"
+              "\tif (dentry->d_flags & DCACHE_REFERENCED) {\n"
+          )
+          DLRU_NEW = DLRU_OLD.replace(
+              "\tif (dentry->d_lockref.count) {\n",
+              "\tif (dentry->d_lockref.count || susfs_keep_dentry(dentry)) {\n", 1)
+          DLRU_FN_OLD = (
+              "static enum lru_status dentry_lru_isolate(struct list_head *item,\n"
+          )
+          DLRU_FN_NEW = (
+              "/* fuse and overlayfs: listings find the mark by dentry, a lower only inode lives as long as it */\n"
+              "static bool susfs_keep_dentry(struct dentry *dentry)\n"
+              "{\n"
+              "\tstruct inode *inode = dentry->d_inode;\n"
+              "\n"
+              "\treturn inode && inode->i_sb->s_op->drop_inode == generic_delete_inode &&\n"
+              "\t       susfs_keep_inode(inode);\n"
+              "}\n"
+              "\n"
+          ) + DLRU_FN_OLD
+          def fix_dcache(s):
+              if DLRU_NEW in s:
+                  return None
+              need(s, DLRU_OLD, 'fs/dcache.c', 'dentry_lru_isolate')
+              need(s, DLRU_FN_OLD, 'fs/dcache.c', 'definisi dentry_lru_isolate')
+              print("dcache.c: dentry bertanda SUSFS di FUSE dan overlayfs tidak dibuang shrinker")
+              return s.replace(DLRU_OLD, DLRU_NEW, 1).replace(DLRU_FN_OLD, DLRU_FN_NEW, 1)
+          def fix_internal(s):
+              if KEEP_NEW in s:
+                  return None
+              need(s, KEEP_OLD, 'fs/internal.h', 'd_alloc_cursor')
+              return s.replace(KEEP_OLD, KEEP_NEW, 1)
+          rw('fs/internal.h', fix_internal)
           rw('fs/inode.c', fix_inode)
+          rw('fs/dcache.c', fix_dcache)
+
+          # mountinfo menyembunyikan mount ksu, tapi mount biasa di atasnya masih mencetak ID induk 2000000000+.
+          # Grup propagasi buatan ksu (200000+) pada mount biasa juga terlihat. Cetak induk terlihat terdekat.
+          MI_EXT_OLD = "extern bool susfs_is_current_ksu_domain(void);\n"
+          MI_EXT_NEW = MI_EXT_OLD + "extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);\n"
+          MI_OLD = (
+              "\tif (r->mnt_id >= DEFAULT_KSU_MNT_ID)\n"
+              "\t\treturn 0;\n"
+              "\n"
+              "\tseq_printf(m, \"%i %i %u:%u \", r->mnt_id, r->mnt_parent->mnt_id,\n"
+          )
+          MI_NEW = MI_OLD.replace("r->mnt_parent->mnt_id,\n",
+              "\n\t\t   susfs_get_non_sus_mnt_id_from_mnt(r->mnt_parent),\n", 1).replace("r->mnt_id, \n", "r->mnt_id,\n", 1)
+          MI_TAG_OLD = (
+              "\tif (IS_MNT_SHARED(r))\n"
+              "\t\tseq_printf(m, \" shared:%i\", r->mnt_group_id);\n"
+              "\tif (IS_MNT_SLAVE(r)) {\n"
+          )
+          MI_TAG_NEW = (
+              "\tif (IS_MNT_SHARED(r) && r->mnt_group_id < DEFAULT_KSU_MNT_GROUP_ID)\n"
+              "\t\tseq_printf(m, \" shared:%i\", r->mnt_group_id);\n"
+              "\tif (IS_MNT_SLAVE(r) && r->mnt_master->mnt_group_id < DEFAULT_KSU_MNT_GROUP_ID) {\n"
+          )
+          def fix_mountinfo(s):
+              if MI_NEW in s and MI_TAG_NEW in s:
+                  return None
+              need(s, MI_EXT_OLD, 'fs/proc_namespace.c', 'extern susfs_is_current_ksu_domain')
+              need(s, MI_OLD, 'fs/proc_namespace.c', 'susfs_show_mountinfo ID induk')
+              # the copy in susfs_show_mountinfo() comes after MI_OLD, show_mountinfo() stays as it is
+              head, tail = s.replace(MI_EXT_OLD, MI_EXT_NEW, 1).split(MI_OLD)
+              if MI_TAG_OLD not in tail:
+                  sys.exit("susfs-fix: tag propagasi susfs_show_mountinfo tidak ketemu")
+              print("proc_namespace.c: mountinfo tidak membocorkan ID induk dan grup propagasi ksu")
+              return head + MI_NEW + tail.replace(MI_TAG_OLD, MI_TAG_NEW, 1)
+          rw('fs/proc_namespace.c', fix_mountinfo)
 
           # mm/memory.c __access_remote_vm(): cek SUS_MAP memakai vma dari find_vma() sebelum loop lalu vma
           # halaman sebelumnya (diisi get_user_pages_remote). Baca /proc/<pid>/mem yang mulai di VMA biasa
@@ -2128,8 +2325,8 @@ jobs:
           if nm.count("if (res != -ENOENT)") < 2:
               err.append("fs/namei.c readlink OPEN_REDIRECT belum mengembalikan byte count")
           rd_c = rd('fs/readdir.c')
-          if rd_c.count("buf->error = 0;\n\t\treturn 0;") != 3:
-              err.append("fs/readdir.c filldir* belum reset buf->error = 0 pada SUS_PATH")
+          if rd_c.count(RD_CALL) != 5 or DIRENT_NEW not in su or SDC_NEW not in su:
+              err.append("fs/readdir.c filldir* belum memakai susfs_is_dirent_sus_path")
           fd = rd('fs/proc/fd.c')
           if fd.count('{') != fd.count('}'): err.append("fs/proc/fd.c brace tidak seimbang")
           if DPATH_FD_OLD in fd: err.append("fs/proc/fd.c masih pakai if (!dpath)")
@@ -2142,8 +2339,15 @@ jobs:
               err.append("fs/proc/base.c proc_map_files_readdir masih membaca elemen kosong")
           if MAPL_NEW not in rd('fs/proc/base.c') or MAPR_NEW not in rd('fs/proc/base.c'):
               err.append("fs/proc/base.c map_files masih membuka VMA SUS_MAP lewat alamat persis")
-          if LRU_NEW not in rd('fs/inode.c') or LRU_INC_NEW not in rd('fs/inode.c'):
+          if LRU_NEW not in rd('fs/inode.c') or KEEP_NEW not in rd('fs/internal.h'):
               err.append("fs/inode.c shrinker masih membuang inode bertanda SUSFS")
+          if IPUT_NEW not in rd('fs/inode.c'):
+              err.append("fs/inode.c iput_final masih membuang inode bertanda SUSFS di FUSE")
+          if DLRU_NEW not in rd('fs/dcache.c') or DLRU_FN_NEW not in rd('fs/dcache.c'):
+              err.append("fs/dcache.c shrinker masih membuang dentry inode bertanda SUSFS")
+          mi = rd('fs/proc_namespace.c')
+          if MI_EXT_NEW not in mi or MI_NEW not in mi or MI_TAG_NEW not in mi:
+              err.append("fs/proc_namespace.c mountinfo masih membocorkan ID mount ksu")
           fdi = rd('fs/notify/fdinfo.c')
           if DPATH_FDINFO_OLD in fdi: err.append("fs/notify/fdinfo.c masih pakai if (!dpath)")
           sp = rd('fs/super.c')
@@ -2162,7 +2366,7 @@ jobs:
               if _t.count('{') != _t.count('}'): err.append(f"{_p} brace tidak seimbang")
           if err:
               sys.exit("susfs-fix GAGAL: " + "; ".join(err))
-          print("susfs-fix: OK, 10 file SUSFS diverifikasi")
+          print("susfs-fix: OK, 16 file SUSFS diverifikasi")
           FIX_SUSFS_414_PY
 
           # ---- Tulis glue parent-kernel xxKSU <-> SUSFS v2.4.0 ----
