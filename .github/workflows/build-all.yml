@@ -1928,13 +1928,104 @@ jobs:
               "\t\t\t\tlen = buflen;\n"
               "\t\t\tif (copy_to_user(buffer, tmp, len))\n"
           )
+          # proc_map_files_readdir(): nr_files menghitung juga VMA SUS_MAP, tapi loop pengisi melewatinya.
+          # Sisa elemen flex_array tak pernah diisi (racun 0x6c), jadi proc_fill_cache() membaca nama
+          # sepanjang 0x6c6c6c6c byte: aplikasi biasa bisa membuat panic lewat ls /proc/self/map_files.
+          MAPF_OLD = (
+              "\t\t\tif (flex_array_put(fa, i++, &info, GFP_KERNEL))\n"
+              "\t\t\t\tBUG();\n"
+              "\t\t}\n"
+              "\t}\n"
+              "\tup_read(&mm->mmap_sem);\n"
+          )
+          MAPF_NEW = MAPF_OLD.replace(
+              "\t\t}\n\t}\n",
+              "\t\t}\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\t\tnr_files = i;\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\t}\n", 1)
+          # Entri yang tak muncul di daftar map_files masih bisa di-readlink bila alamatnya ditebak
+          # (mincore), lewat lookup baru maupun dentry yang sudah di-cache pembaca lain.
+          MAPL_OLD = (
+              "\tif (!vma)\n"
+              "\t\tgoto out_no_vma;\n"
+              "\n"
+              "\tif (vma->vm_file)\n"
+          )
+          MAPL_NEW = MAPL_OLD.replace(
+              "\n\n",
+              "\n\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+              "\t\tgoto out_no_vma;\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\n", 1)
+          MAPR_OLD = (
+              "\t\tdown_read(&mm->mmap_sem);\n"
+              "\t\texact_vma_exists = !!find_exact_vma(mm, vm_start, vm_end);\n"
+          )
+          MAPR_NEW = (
+              "\t\tstruct vm_area_struct *vma;\n"
+              "\n"
+              "\t\tdown_read(&mm->mmap_sem);\n"
+              "\t\tvma = find_exact_vma(mm, vm_start, vm_end);\n"
+              "\t\texact_vma_exists = !!vma;\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+              "\t\tif (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n"
+              "\t\t\texact_vma_exists = false;\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+          )
           def fix_proc_base(s):
-              if PROC_RL_NEW in s:
-                  return None
-              need(s, PROC_RL_OLD, 'fs/proc/base.c', 'do_proc_readlink OPEN_REDIRECT buflen')
-              print("proc/base.c: do_proc_readlink OPEN_REDIRECT isi tmp sampai PAGE_SIZE lalu potong ke buflen")
-              return s.replace(PROC_RL_OLD, PROC_RL_NEW, 1)
+              o = s
+              for old, new, lbl in (
+                  (PROC_RL_OLD, PROC_RL_NEW, "do_proc_readlink OPEN_REDIRECT isi tmp sampai PAGE_SIZE lalu potong ke buflen"),
+                  (MAPF_OLD, MAPF_NEW, "proc_map_files_readdir nr_files hanya elemen yang terisi"),
+                  (MAPL_OLD, MAPL_NEW, "proc_map_files_lookup menolak VMA SUS_MAP"),
+                  (MAPR_OLD, MAPR_NEW, "map_files_d_revalidate menolak VMA SUS_MAP"),
+              ):
+                  if new in s:
+                      continue
+                  need(s, old, 'fs/proc/base.c', lbl)
+                  s = s.replace(old, new, 1)
+                  print(f"proc/base.c: {lbl}")
+              return s if s != o else None
           rw('fs/proc/base.c', fix_proc_base)
+
+          # Tanda SUSFS menempel di i_mapping->flags. Saat memori sempit shrinker membuang inode yang
+          # menganggur, tandanya ikut hilang, dan berkas tampil lagi (sus_path, sus_map, sus_kstat,
+          # open_redirect di ext4/f2fs). Lewati inode bertanda; tanpa referensi, jadi unmount dan
+          # penghapusan berkas tetap membuangnya.
+          LRU_INC_OLD = '#include "internal.h"\n'
+          LRU_INC_NEW = LRU_INC_OLD + (
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "#include <linux/susfs_def.h>\n"
+              "\n"
+              "/* the marks are lost with the inode, reclaim would expose the file again */\n"
+              "#define SUSFS_INODE_MARKS (BIT(AS_FLAGS_SUS_PATH) | BIT(AS_FLAGS_SUS_KSTAT) | \\\n"
+              "\t\t\t   BIT(AS_FLAGS_OPEN_REDIRECT) | BIT(AS_FLAGS_SUS_MAP) | \\\n"
+              "\t\t\t   BIT(AS_FLAGS_SUS_PATH_SDCARDFS))\n"
+              "#else\n"
+              "#define SUSFS_INODE_MARKS 0\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+          )
+          LRU_OLD = (
+              "\tif (atomic_read(&inode->i_count) ||\n"
+              "\t    (inode->i_state & ~I_REFERENCED)) {\n"
+              "\t\tlist_lru_isolate(lru, &inode->i_lru);\n"
+          )
+          LRU_NEW = LRU_OLD.replace(
+              "~I_REFERENCED)) {\n",
+              "~I_REFERENCED) ||\n"
+              "\t    (inode->i_data.flags & SUSFS_INODE_MARKS)) {\n", 1)
+          def fix_inode(s):
+              if LRU_NEW in s:
+                  return None
+              need(s, LRU_INC_OLD, 'fs/inode.c', 'include internal.h')
+              need(s, LRU_OLD, 'fs/inode.c', 'inode_lru_isolate')
+              print("inode.c: inode bertanda SUSFS tidak dibuang shrinker")
+              return s.replace(LRU_INC_OLD, LRU_INC_NEW, 1).replace(LRU_OLD, LRU_NEW, 1)
+          rw('fs/inode.c', fix_inode)
 
           # mm/memory.c __access_remote_vm(): cek SUS_MAP memakai vma dari find_vma() sebelum loop lalu vma
           # halaman sebelumnya (diisi get_user_pages_remote). Baca /proc/<pid>/mem yang mulai di VMA biasa
@@ -2047,6 +2138,12 @@ jobs:
               err.append("mm/memory.c __access_remote_vm masih memakai vma basi untuk cek SUS_MAP")
           if PROC_RL_NEW not in rd('fs/proc/base.c'):
               err.append("fs/proc/base.c do_proc_readlink OPEN_REDIRECT masih memakai buflen pengguna")
+          if MAPF_NEW not in rd('fs/proc/base.c'):
+              err.append("fs/proc/base.c proc_map_files_readdir masih membaca elemen kosong")
+          if MAPL_NEW not in rd('fs/proc/base.c') or MAPR_NEW not in rd('fs/proc/base.c'):
+              err.append("fs/proc/base.c map_files masih membuka VMA SUS_MAP lewat alamat persis")
+          if LRU_NEW not in rd('fs/inode.c') or LRU_INC_NEW not in rd('fs/inode.c'):
+              err.append("fs/inode.c shrinker masih membuang inode bertanda SUSFS")
           fdi = rd('fs/notify/fdinfo.c')
           if DPATH_FDINFO_OLD in fdi: err.append("fs/notify/fdinfo.c masih pakai if (!dpath)")
           sp = rd('fs/super.c')
