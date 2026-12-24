@@ -32,7 +32,7 @@ fn exec_shell_commands(commands: &[(&str, &[&str])], log_prefix: &str) -> Result
     Ok(())
 }
 
-fn enable_adb_root(port: u16) -> Result<()> {
+fn set_adb_props(debuggable: &str, adb_secure: &str, adb_root: &str, port: &str) -> Result<()> {
     // We are in limited root by magica
     anyhow::ensure!(
         rustix::process::getuid().as_raw() == 0,
@@ -53,7 +53,6 @@ fn enable_adb_root(port: u16) -> Result<()> {
     let props_serial = "/dev/__properties__/properties_serial";
     let debuggable_context = format!("/dev/__properties__/{debuggable_context}");
     let adb_secure_context = format!("/dev/__properties__/{adb_secure_context}");
-    let port_str = port.to_string();
 
     // chmod property files to writable
     exec_shell_commands(
@@ -67,12 +66,12 @@ fn enable_adb_root(port: u16) -> Result<()> {
 
     // Set properties via internal API (always restore 0444 permissions on error)
     let set_res = (|| -> Result<()> {
-        rp.set("ro.debuggable", "1")
+        rp.set("ro.debuggable", debuggable)
             .context("Failed to set ro.debuggable")?;
-        info!("Executing: resetprop -n ro.debuggable 1");
-        rp.set("ro.adb.secure", "0")
+        info!("Executing: resetprop -n ro.debuggable {debuggable}");
+        rp.set("ro.adb.secure", adb_secure)
             .context("Failed to set ro.adb.secure")?;
-        info!("Executing: resetprop -n ro.adb.secure 0");
+        info!("Executing: resetprop -n ro.adb.secure {adb_secure}");
         Ok(())
     })();
 
@@ -90,8 +89,8 @@ fn enable_adb_root(port: u16) -> Result<()> {
     // Restart adbd
     exec_shell_commands(
         &[
-            ("setprop", &["service.adb.root", "1"]),
-            ("setprop", &["service.adb.tcp.port", &port_str]),
+            ("setprop", &["service.adb.root", adb_root]),
+            ("setprop", &["service.adb.tcp.port", port]),
             ("setprop", &["ctl.restart", "adbd"]),
         ],
         "Executing",
@@ -149,7 +148,7 @@ fn connect_to_device(port: u16) -> Result<ADBTcpDevice> {
 }
 
 pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
-    // Check before adb is opened: only late-load closes it again
+    // Fail before adb is opened where possible
     anyhow::ensure!(
         !package_name.is_empty()
             && package_name
@@ -158,11 +157,20 @@ pub fn run(port: u16, package_name: &String, allow_shell: bool) -> Result<()> {
         "Invalid package name: {package_name}"
     );
 
-    enable_adb_root(port)?;
-
-    let mut device = connect_to_device(port)?;
-
     let self_path = std::env::current_exe().context("Failed to get self exe path")?;
+
+    let connected =
+        set_adb_props("1", "0", "1", &port.to_string()).and_then(|()| connect_to_device(port));
+    let mut device = match connected {
+        Ok(device) => device,
+        Err(e) => {
+            // late-load never ran, so nothing else closes adb again
+            if let Err(e) = set_adb_props("0", "1", "0", "0") {
+                error!("Failed to restore adb properties: {e:?}");
+            }
+            return Err(e);
+        }
+    };
 
     let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let self_quoted = shell_quote(&self_path.to_string_lossy());
