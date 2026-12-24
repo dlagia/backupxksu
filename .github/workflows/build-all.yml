@@ -1919,9 +1919,45 @@ jobs:
               "/* sus_path uid filter (bitmap)          */\n"
           )
           DIRENT_NEW = (
+              "__attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)\n"
+              "{\n"
+              "\treturn susfs_is_inode_sus_path_for_uid(inode, current_uid());\n"
+              "}\n"
+              "\n"
+              "/* inotify delivers the events of other tasks, it asks for the uid of the watcher */\n"
+              "bool susfs_is_inode_sus_path_for_watcher(struct inode *inode, kuid_t kuid)\n"
+              "{\n"
+              "\tuid_t uid = kuid.val % 100000;\n"
+              "\n"
+              "\treturn susfs_is_inode_sus_path_for_uid(inode, kuid) ||\n"
+              "\t\t(uid >= 10000 && inode && inode->i_mapping &&\n"
+              "\t\ttest_bit(AS_FLAGS_SUS_PATH_SDCARDFS, &inode->i_mapping->flags) &&\n"
+              "\t\t!susfs_is_uid_allowed_for_sus_path(uid));\n"
+              "}\n"
+              "\n"
               "#if IS_ENABLED(CONFIG_SDCARD_FS)\n"
-              "/* the owner app is only known once sdcardfs has the inode, hide the entry until then */\n"
-              "static bool susfs_is_sdcardfs_dirent_sus_path(struct super_block *sb, u64 ino) {\n"
+              "/* sdcardfs has no inode for the entry yet: work out the owner like get_derived_permission_new() */\n"
+              "static bool susfs_is_sdcardfs_dirent_owner(struct inode *dir, const char *name, int namlen) {\n"
+              "\tstruct sdcardfs_inode_data *data = SDCARDFS_I(dir)->data;\n"
+              "\tappid_t appid;\n"
+              "\tchar *pkg;\n"
+              "\tbool owner;\n"
+              "\n"
+              "\tif (data->perm != PERM_ANDROID_DATA && data->perm != PERM_ANDROID_OBB &&\n"
+              "\t\tdata->perm != PERM_ANDROID_MEDIA)\n"
+              "\t\treturn uid_eq(dir->i_uid, current_uid());\n"
+              "\tpkg = kstrndup(name, namlen, GFP_KERNEL);\n"
+              "\tif (!pkg)\n"
+              "\t\treturn false;\n"
+              "\tappid = get_appid(pkg);\n"
+              "\towner = appid && !is_excluded(pkg, data->userid) &&\n"
+              "\t\tmultiuser_get_uid(data->userid, appid) == current_uid().val;\n"
+              "\tkfree(pkg);\n"
+              "\treturn owner;\n"
+              "}\n"
+              "\n"
+              "static bool susfs_is_sdcardfs_dirent_sus_path(struct dentry *dir, const char *name, int namlen, u64 ino) {\n"
+              "\tstruct super_block *sb = dir->d_sb;\n"
               "\tuid_t uid = current_uid().val % 100000;\n"
               "\tstruct inode *lower;\n"
               "\tbool hide;\n"
@@ -1931,12 +1967,13 @@ jobs:
               "\tlower = ilookup(sdcardfs_lower_super(sb), ino);\n"
               "\tif (!lower)\n"
               "\t\treturn false;\n"
-              "\thide = susfs_is_sdcardfs_lower_sus_path(lower) && !susfs_is_uid_allowed_for_sus_path(uid);\n"
+              "\thide = susfs_is_sdcardfs_lower_sus_path(lower) && !susfs_is_uid_allowed_for_sus_path(uid) &&\n"
+              "\t\t!susfs_is_sdcardfs_dirent_owner(d_inode(dir), name, namlen);\n"
               "\tiput(lower);\n"
               "\treturn hide;\n"
               "}\n"
               "#else\n"
-              "static inline bool susfs_is_sdcardfs_dirent_sus_path(struct super_block *sb, u64 ino) { return false; }\n"
+              "static inline bool susfs_is_sdcardfs_dirent_sus_path(struct dentry *dir, const char *name, int namlen, u64 ino) { return false; }\n"
               "#endif\n"
               "\n"
               "/*\n"
@@ -1959,13 +1996,17 @@ jobs:
               "\t\treturn true;\n"
               "\n"
               "\tif (sb->s_magic != FUSE_SUPER_MAGIC && sb->s_magic != OVERLAYFS_SUPER_MAGIC)\n"
-              "\t\treturn !inode && susfs_is_sdcardfs_dirent_sus_path(sb, ino);\n"
+              "\t\treturn !inode && susfs_is_sdcardfs_dirent_sus_path(dir, name, namlen, ino);\n"
               "\n"
               "\tdentry = d_hash_and_lookup(dir, &qname);\n"
-              "\tif (IS_ERR_OR_NULL(dentry))\n"
+              "\tif (IS_ERR(dentry))\n"
               "\t\treturn false;\n"
-              "\tinode = d_inode(dentry);\n"
-              "\thide = inode && susfs_is_inode_sus_path(inode);\n"
+              "\tinode = dentry ? d_inode(dentry) : NULL;\n"
+              "\tif (inode)\n"
+              "\t\thide = susfs_is_inode_sus_path(inode);\n"
+              "\telse if (sb->s_magic == FUSE_SUPER_MAGIC && current_uid().val % 100000 >= 10000)\n"
+              "\t\thide = susfs_is_fuse_sus_name(sb->s_dev, d_inode(dir)->i_ino, name, namlen) &&\n"
+              "\t\t\t!susfs_is_uid_allowed_for_sus_path(current_uid().val % 100000);\n"
               "\tdput(dentry);\n"
               "\treturn hide;\n"
               "}\n"
@@ -1996,11 +2037,442 @@ jobs:
               print("susfs.c: susfs_is_dirent_sus_path untuk daftar folder")
               return s.replace(DIRENT_OLD, DIRENT_NEW, 1)
 
+          # fs/namei.c: SUS_PATH hanya dicek pada dentry yang masih di-cache dan pada komponen terakhir. Akibatnya
+          # open() tembus sesudah reclaim, berkas/x dijawab ENOTDIR, folder/x dijawab EACCES, dan O_CREAT atau rename
+          # ke path tersembunyi membuat berkas ..5.u.S sungguhan yang lalu mewakili semua path tersembunyi di folder itu.
+          # Tiap mkdir/unlink/rename ke path tersembunyi juga menambah satu dentry kembar yang tidak pernah dibuang.
+          NM_SUS = (
+              ((
+                  "\tif (!(flags & WALK_MORE) && nd->depth)\n"
+                  "\t\tput_link(nd);\n"
+                  "\tif (likely(!d_is_symlink(path->dentry)) ||\n"
+              ),
+              (
+                  "\tif (!(flags & WALK_MORE) && nd->depth)\n"
+                  "\t\tput_link(nd);\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\t/* every component ends up here: also a folder without x, a file used as a folder, a symlink, a mount root */\n"
+                  "\tif (unlikely(susfs_is_inode_sus_path(inode))) {\n"
+                  "\t\tpath_to_nameidata(path, nd);\n"
+                  "\t\treturn -ENOENT;\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tif (likely(!d_is_symlink(path->dentry)) ||\n"
+              )),
+              ((
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tfor (;;) {\n"
+                  "\t\tif (!dentry) {\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\t\t\tif (found_sus_path) {\n"
+                  "\t\t\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &wq);\n"
+              ),
+              (
+                  "again:\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tfor (;;) {\n"
+                  "\t\tif (!dentry) {\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\t\t\tif (found_sus_path) {\n"
+                  "\t\t\t\t/* never create the fake name, all sus paths of this folder would show up as that file */\n"
+                  "\t\t\t\tif ((open_flag & O_CREAT) && got_write &&\n"
+                  "\t\t\t\t\t!inode_permission2(nd->path.mnt, dir_inode, MAY_WRITE | MAY_EXEC))\n"
+                  "\t\t\t\t\treturn -EACCES;\n"
+                  "\t\t\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &sus_wq);\n"
+              )),
+              ((
+                  "\t\t\t\t    mode, opened);\n"
+                  "\t\tif (unlikely(error == -ENOENT) && create_error)\n"
+                  "\t\t\terror = create_error;\n"
+                  "\t\treturn error;\n"
+              ),
+              (
+                  "\t\t\t\t    mode, opened);\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\t\tif (error > 0) {\n"
+                  "\t\t\tdentry = path->dentry;\n"
+                  "\t\t\tgoto out_no_open;\n"
+                  "\t\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\t\tif (unlikely(error == -ENOENT) && create_error)\n"
+                  "\t\t\terror = create_error;\n"
+                  "\t\treturn error;\n"
+              )),
+              ((
+                  "out_no_open:\n"
+                  "\tpath->dentry = dentry;\n"
+              ),
+              (
+                  "out_no_open:\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\t/* the dentry can be gone while the marked inode is still cached, so check what the lookup found too */\n"
+                  "\tif (is_nd_state_open_last && dentry->d_inode) {\n"
+                  "\t\tif (found_sus_path) {\n"
+                  "\t\t\terror = -ENOENT;\n"
+                  "\t\t\tgoto out_dput;\n"
+                  "\t\t}\n"
+                  "\t\tif (susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+                  "\t\t\tdput(dentry);\n"
+                  "\t\t\tdentry = NULL;\n"
+                  "\t\t\tfound_sus_path = true;\n"
+                  "\t\t\topen_flag = op->open_flag;\n"
+                  "\t\t\tcreate_error = 0;\n"
+                  "\t\t\tgoto again;\n"
+                  "\t\t}\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tpath->dentry = dentry;\n"
+              )),
+              ((
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tif (dentry && !IS_ERR(dentry) && dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+                  "\t\tif (d_in_lookup(dentry))\n"
+                  "\t\t\td_lookup_done(dentry);\n"
+                  "\t\tdput(dentry);\n"
+                  "\t\treturn NULL;\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\treturn dentry;\n"
+                  "}\n"
+                  "\n"
+              ),
+              (
+                  "\treturn dentry;\n"
+                  "}\n"
+                  "\n"
+              )),
+              ((
+                  "\tif (dentry) {\n"
+                  "\t\treturn dentry;\n"
+                  "\t}\n"
+                  "#else\n"
+              ),
+              (
+                  "\tif (dentry) {\n"
+                  "\t\tif (IS_ERR(dentry) || !dentry->d_inode || !susfs_is_inode_sus_path(dentry->d_inode))\n"
+                  "\t\t\treturn dentry;\n"
+                  "\t\t/* no second dentry for the same name: fuse and overlayfs keep it forever, elsewhere it outlives the file */\n"
+                  "\t\tgoto sus_path;\n"
+                  "\t}\n"
+                  "#else\n"
+              )),
+              ((
+                  "\t\tbool is_fuse = dentry->d_inode->i_sb->s_magic == FUSE_SUPER_MAGIC;\n"
+                  "\n"
+              ),
+              (
+                  "sus_path:\n"
+              )),
+              ((
+                  "\t\tif (is_fuse &&\n"
+                  "\t\t\t(flags & (LOOKUP_CREATE | LOOKUP_EXCL)))\n"
+                  "\t\t\treturn ERR_PTR(-EACCES);\n"
+                  "\t\tdentry = d_alloc(base, &susfs_fake_qstr_name);\n"
+                  "\t\tfound_sus_path = true;\n"
+                  "\t\tgoto retry;\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+              ),
+              (
+                  "\t\t// - Same on any other fs the app can write to, and for a rename onto a sus path.\n"
+                  "\t\tif ((flags & (LOOKUP_CREATE | LOOKUP_EXCL | LOOKUP_RENAME_TARGET)) &&\n"
+                  "\t\t\t(base->d_inode->i_op->permission2 || !inode_permission(base->d_inode, MAY_WRITE | MAY_EXEC)))\n"
+                  "\t\t\treturn ERR_PTR(-EACCES);\n"
+                  "\t\tfound_sus_path = true;\n"
+                  "\t\tdentry = lookup_dcache(&susfs_fake_qstr_name, base, flags);\n"
+                  "\t\tif (!dentry) {\n"
+                  "\t\t\tdentry = d_alloc(base, &susfs_fake_qstr_name);\n"
+                  "\t\t\tgoto retry;\n"
+                  "\t\t}\n"
+                  "\t}\n"
+                  "\t/* a real file with the fake name must not stand in for the sus path */\n"
+                  "\tif (found_sus_path && !IS_ERR(dentry) && dentry->d_inode) {\n"
+                  "\t\tdput(dentry);\n"
+                  "\t\treturn ERR_PTR(-ENOENT);\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+              )),
+              ((
+                  "\t\tfound_sus_path = true;\n"
+                  "\t\tgoto retry;\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "out:\n"
+              ),
+              (
+                  "\t\tfound_sus_path = true;\n"
+                  "\t\tgoto retry;\n"
+                  "\t}\n"
+                  "\tif (found_sus_path && !IS_ERR(dentry) && dentry->d_inode) {\n"
+                  "\t\tdput(dentry);\n"
+                  "\t\tdentry = ERR_PTR(-ENOENT);\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "out:\n"
+              )),
+              ((
+                  "\tbool is_nd_state_open_last = (nd->state & ND_STATE_OPEN_LAST);\n"
+              ),
+              (
+                  "\tbool is_nd_state_open_last = (nd->state & ND_STATE_OPEN_LAST);\n"
+                  "\tDECLARE_WAIT_QUEUE_HEAD_ONSTACK(sus_wq);\n"
+              )),
+              ((
+                  "\tbool is_nd_flags_lookup_last = (flags & ND_FLAGS_LOOKUP_LAST);\n"
+              ),
+              (
+                  "\tbool is_nd_flags_lookup_last = (flags & ND_FLAGS_LOOKUP_LAST);\n"
+                  "\t/* waiters never leave wq, waking it again for the fake name would run into their dead stacks */\n"
+                  "\tDECLARE_WAIT_QUEUE_HEAD_ONSTACK(sus_wq);\n"
+              )),
+              ((
+                  "\t\t\t\t\tif (found_sus_path) {\n"
+                  "\t\t\t\t\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &wq);\n"
+              ),
+              (
+                  "\t\t\t\t\tif (found_sus_path) {\n"
+                  "\t\t\t\t\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &sus_wq);\n"
+              )),
+              ((
+                  "\t\t\tdput(dentry);\n"
+                  "\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &wq);\n"
+              ),
+              (
+                  "\t\t\tdput(dentry);\n"
+                  "\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &sus_wq);\n"
+              )),
+          )
+          def fix_namei_sus_path(s):
+              if all(new in s for _, new in NM_SUS):
+                  return None
+              for i, (old, new) in enumerate(NM_SUS):
+                  need(s, old, 'fs/namei.c', 'SUS_PATH bagian %d' % i)
+                  s = s.replace(old, new, 1)
+              print("namei.c: SUS_PATH %d bagian ditambal" % len(NM_SUS))
+              return s
+
+          # fs/susfs.c: ls di FUSE tanpa dentry, app pemilik di sdcardfs, dan uid pengamat untuk inotify.
+          SU_SUS = (
+              ((
+                  "static bool susfs_is_sdcardfs_inode_sus_path(struct inode *inode, uid_t uid, bool *hide) {\n"
+              ),
+              (
+                  "static bool susfs_is_sdcardfs_inode_sus_path(struct inode *inode, kuid_t kuid, bool *hide) {\n"
+              )),
+              ((
+                  "\tif (uid_eq(inode->i_uid, current_uid()))\n"
+                  "\t\treturn true;\n"
+                  "\t*hide = !susfs_is_uid_allowed_for_sus_path(uid);\n"
+              ),
+              (
+                  "\tif (uid_eq(inode->i_uid, kuid))\n"
+                  "\t\treturn true;\n"
+                  "\t*hide = !susfs_is_uid_allowed_for_sus_path(kuid.val % 100000);\n"
+              )),
+              ((
+                  "static inline bool susfs_is_sdcardfs_inode_sus_path(struct inode *inode, uid_t uid, bool *hide) { return false; }\n"
+              ),
+              (
+                  "static inline bool susfs_is_sdcardfs_inode_sus_path(struct inode *inode, kuid_t kuid, bool *hide) { return false; }\n"
+              )),
+              ((
+                  "__attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)\n"
+                  "{\n"
+                  "\tuid_t uid = current_uid().val % 100000;\n"
+              ),
+              (
+                  "static __attribute__((hot)) bool susfs_is_inode_sus_path_for_uid(struct inode *inode, kuid_t kuid)\n"
+                  "{\n"
+                  "\tuid_t uid = kuid.val % 100000;\n"
+              )),
+              ((
+                  "\tif (susfs_is_sdcardfs_inode_sus_path(inode, uid, &hide_sdcardfs))\n"
+              ),
+              (
+                  "\tif (susfs_is_sdcardfs_inode_sus_path(inode, kuid, &hide_sdcardfs))\n"
+              )),
+              ((
+                  "void susfs_add_sus_path(void __user **user_info) {\n"
+              ),
+              (
+                  "/*\n"
+                  " * fuse: the daemon can drop the dentry of a sus path while its inode stays, and\n"
+                  " * a listing has no usable ino there. Remember the name and the ino of the folder.\n"
+                  " * Entries are never freed, there is one per sus path.\n"
+                  " */\n"
+                  "struct susfs_fuse_sus_name {\n"
+                  "\tstruct list_head list;\n"
+                  "\tdev_t dev;\n"
+                  "\tunsigned long dir_ino;\n"
+                  "\tint len;\n"
+                  "\tchar name[];\n"
+                  "};\n"
+                  "static LIST_HEAD(LH_FUSE_SUS_NAME);\n"
+                  "\n"
+                  "static bool susfs_is_fuse_sus_name(dev_t dev, unsigned long dir_ino, const char *name, int len) {\n"
+                  "\tstruct susfs_fuse_sus_name *cursor;\n"
+                  "\tbool found = false;\n"
+                  "\n"
+                  "\trcu_read_lock();\n"
+                  "\tlist_for_each_entry_rcu(cursor, &LH_FUSE_SUS_NAME, list) {\n"
+                  "\t\t/* shared storage ignores case */\n"
+                  "\t\tif (cursor->dir_ino == dir_ino && cursor->dev == dev && cursor->len == len &&\n"
+                  "\t\t\t!strncasecmp(cursor->name, name, len)) {\n"
+                  "\t\t\tfound = true;\n"
+                  "\t\t\tbreak;\n"
+                  "\t\t}\n"
+                  "\t}\n"
+                  "\trcu_read_unlock();\n"
+                  "\treturn found;\n"
+                  "}\n"
+                  "\n"
+                  "static void susfs_add_fuse_sus_name(struct dentry *dentry) {\n"
+                  "\tstruct dentry *parent = dget_parent(dentry);\n"
+                  "\tdev_t dev = dentry->d_sb->s_dev;\n"
+                  "\tunsigned long dir_ino = d_inode(parent)->i_ino;\n"
+                  "\tstruct susfs_fuse_sus_name *new;\n"
+                  "\tstruct name_snapshot name;\n"
+                  "\tint len;\n"
+                  "\n"
+                  "\tif (parent == dentry)\n"
+                  "\t\tgoto out_dput;\n"
+                  "\ttake_dentry_name_snapshot(&name, dentry);\n"
+                  "\tlen = strlen(name.name);\n"
+                  "\tmutex_lock(&susfs_mutex_lock_sus_path);\n"
+                  "\tif (!susfs_is_fuse_sus_name(dev, dir_ino, name.name, len)) {\n"
+                  "\t\tnew = kmalloc(sizeof(*new) + len + 1, GFP_KERNEL);\n"
+                  "\t\tif (new) {\n"
+                  "\t\t\tnew->dev = dev;\n"
+                  "\t\t\tnew->dir_ino = dir_ino;\n"
+                  "\t\t\tnew->len = len;\n"
+                  "\t\t\tmemcpy(new->name, name.name, len + 1);\n"
+                  "\t\t\tlist_add_tail_rcu(&new->list, &LH_FUSE_SUS_NAME);\n"
+                  "\t\t}\n"
+                  "\t}\n"
+                  "\tmutex_unlock(&susfs_mutex_lock_sus_path);\n"
+                  "\trelease_dentry_name_snapshot(&name);\n"
+                  "out_dput:\n"
+                  "\tdput(parent);\n"
+                  "}\n"
+                  "\n"
+                  "/*\n"
+                  " * A watch set through fuse or sdcardfs sits on the lower folder and gets the\n"
+                  " * lower inodes. Same separate bit as sdcardfs, the daemon still has to see them.\n"
+                  " */\n"
+                  "static void susfs_flag_fuse_lower_inode(const struct path *path) {\n"
+                  "\tconst struct dentry_operations *op = path->dentry->d_op;\n"
+                  "\tstruct name_snapshot name, lower_name;\n"
+                  "\tstruct path lower;\n"
+                  "\tstruct inode *inode;\n"
+                  "\n"
+                  "\tif (!op || !op->d_canonical_path)\n"
+                  "\t\treturn;\n"
+                  "\top->d_canonical_path(path, &lower);\n"
+                  "\tinode = d_backing_inode(lower.dentry);\n"
+                  "\ttake_dentry_name_snapshot(&name, path->dentry);\n"
+                  "\ttake_dentry_name_snapshot(&lower_name, lower.dentry);\n"
+                  "\t/* a daemon without canonical paths makes this its own working directory */\n"
+                  "\tif (inode && inode->i_sb->s_magic != FUSE_SUPER_MAGIC &&\n"
+                  "\t\t!strcasecmp(name.name, lower_name.name)) {\n"
+                  "\t\tif (inode->i_sb->s_magic == SDCARDFS_SUPER_MAGIC)\n"
+                  "\t\t\tsusfs_flag_sdcardfs_lower_inode(inode, name.name);\n"
+                  "\t\telse\n"
+                  "\t\t\tset_bit(AS_FLAGS_SUS_PATH_SDCARDFS, &inode->i_mapping->flags);\n"
+                  "\t}\n"
+                  "\trelease_dentry_name_snapshot(&lower_name);\n"
+                  "\trelease_dentry_name_snapshot(&name);\n"
+                  "\tpath_put(&lower);\n"
+                  "}\n"
+                  "\n"
+                  "void susfs_add_sus_path(void __user **user_info) {\n"
+              )),
+              ((
+                  "\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);\n"
+                  "\t\tSUSFS_LOGI(\"flagged AS_FLAGS_SUS_PATH on pathname: '%s', fi->nodeid"
+              ),
+              (
+                  "\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);\n"
+                  "\t\tsusfs_add_fuse_sus_name(path.dentry);\n"
+                  "\t\tsusfs_flag_fuse_lower_inode(&path);\n"
+                  "\t\tSUSFS_LOGI(\"flagged AS_FLAGS_SUS_PATH on pathname: '%s', fi->nodeid"
+              )),
+              ((
+                  "\t\t\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);\n"
+                  "\t\t\t\tSUSFS_LOGI(\"re-flag AS_FLAGS_SUS_PATH on path '%s', fi->inode"
+              ),
+              (
+                  "\t\t\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);\n"
+                  "\t\t\t\tsusfs_add_fuse_sus_name(path.dentry);\n"
+                  "\t\t\t\tsusfs_flag_fuse_lower_inode(&path);\n"
+                  "\t\t\t\tSUSFS_LOGI(\"re-flag AS_FLAGS_SUS_PATH on path '%s', fi->inode"
+              )),
+          )
+          def fix_susfs_sus_path(s):
+              if all(new in s for _, new in SU_SUS):
+                  return None
+              for i, (old, new) in enumerate(SU_SUS):
+                  need(s, old, 'fs/susfs.c', 'SUS_PATH bagian %d' % i)
+                  s = s.replace(old, new, 1)
+              print("susfs.c: SUS_PATH %d bagian ditambal" % len(SU_SUS))
+              return s
+
+          # inotify pada folder induk mengirim nama path tersembunyi setiap kali root menyentuhnya.
+          IN_SUS = (
+              ((
+                  "#include \"inotify.h\"\n"
+                  "\n"
+              ),
+              (
+                  "#include \"inotify.h\"\n"
+                  "\n"
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "extern bool susfs_is_inode_sus_path_for_watcher(struct inode *inode, kuid_t kuid);\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\n"
+              )),
+              ((
+                  "\tif (file_name) {\n"
+                  "\t\tlen = strlen(file_name);\n"
+                  "\t\talloc_len += len + 1;\n"
+                  "\t}\n"
+              ),
+              (
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\t/* a watch on the folder must not give away the name of a sus path */\n"
+                  "\tif (file_name && group->inotify_data.ucounts) {\n"
+                  "\t\tstruct inode *child = NULL;\n"
+                  "\n"
+                  "\t\tif (data_type == FSNOTIFY_EVENT_PATH)\n"
+                  "\t\t\tchild = d_inode(((const struct path *)data)->dentry);\n"
+                  "\t\telse if (data_type == FSNOTIFY_EVENT_INODE)\n"
+                  "\t\t\tchild = (struct inode *)data;\n"
+                  "\t\tif (child && susfs_is_inode_sus_path_for_watcher(child, group->inotify_data.ucounts->uid))\n"
+                  "\t\t\treturn 0;\n"
+                  "\t}\n"
+                  "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+                  "\tif (file_name) {\n"
+                  "\t\tlen = strlen(file_name);\n"
+                  "\t\talloc_len += len + 1;\n"
+                  "\t}\n"
+              )),
+          )
+          def fix_inotify(s):
+              if all(new in s for _, new in IN_SUS):
+                  return None
+              for i, (old, new) in enumerate(IN_SUS):
+                  need(s, old, 'fs/notify/inotify/inotify_fsnotify.c', 'SUS_PATH bagian %d' % i)
+                  s = s.replace(old, new, 1)
+              print("inotify_fsnotify.c: SUS_PATH %d bagian ditambal" % len(IN_SUS))
+              return s
+
           rw('fs/stat.c', fix_stat)
           rw('fs/statfs.c', fix_statfs)
           rw('fs/susfs.c', fix_susfs)
           rw('fs/susfs.c', fix_dirent)
+          rw('fs/susfs.c', fix_susfs_sus_path)
           rw('fs/namei.c', fix_namei)
+          rw('fs/namei.c', fix_namei_sus_path)
+          rw('fs/notify/inotify/inotify_fsnotify.c', fix_inotify)
           rw('fs/readdir.c', fix_readdir)
           rw('fs/proc/fd.c', fix_fd)
           rw('fs/notify/fdinfo.c', fix_fdinfo)
@@ -2316,6 +2788,9 @@ jobs:
           if "for (retry = 0; retry < 30; retry++)" not in su:
               err.append("fs/susfs.c susfs_sdcard_monitor_fn belum punya retry/disable fallback")
           nm = rd('fs/namei.c')
+          for _p, _t, _r in (('fs/namei.c', nm, NM_SUS), ('fs/susfs.c', su, SU_SUS),
+                             ('fs/notify/inotify/inotify_fsnotify.c', rd('fs/notify/inotify/inotify_fsnotify.c'), IN_SUS)):
+              if not all(new in _t for _, new in _r): err.append(f"{_p} SUS_PATH belum lengkap")
           if "READ_ONCE(dentry->d_inode)" not in nm:
               err.append("fs/namei.c lookup_fast belum memakai READ_ONCE(dentry->d_inode)")
           if "new_file = get_empty_filp();" not in nm:
@@ -2366,7 +2841,7 @@ jobs:
               if _t.count('{') != _t.count('}'): err.append(f"{_p} brace tidak seimbang")
           if err:
               sys.exit("susfs-fix GAGAL: " + "; ".join(err))
-          print("susfs-fix: OK, 16 file SUSFS diverifikasi")
+          print("susfs-fix: OK, 17 file SUSFS diverifikasi")
           FIX_SUSFS_414_PY
 
           # ---- Tulis glue parent-kernel xxKSU <-> SUSFS v2.4.0 ----
