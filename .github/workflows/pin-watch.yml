@@ -135,27 +135,17 @@ jobs:
               continue
             fi
 
-            echo 1 > /tmp/ada_drift
-
             # Periksa kunci permanen '# TAHAN <NAMA> SELALU' SEBELUM API compare
             # agar pin yang sengaja dikunci permanen tidak salah vonis TAK BISA DIBANDINGKAN
-            # saat hulu melakukan force-push/rewrite riwayat.
-            baris_selalu=$(tr -d '\r' < "$WF" | grep -E "^# TAHAN ${pola_nama} SELALU([[:space:]].*)?$" | head -n 1 || true)
-            if [ -n "$baris_selalu" ]; then
-              sha_tahan=$(printf '%s' "$baris_selalu" | awk '{print $4}')
-              if [ "$sha_tahan" = "SELALU" ]; then
-                printf '| %s | `%s` | `%s` | dikunci permanen | **DITAHAN PERMANEN** - dikunci di `%s` (`# TAHAN %s SELALU`) |\n' \
-                  "$nama" "${pin:0:9}" "${head:0:9}" "${pin:0:9}" "${pola_nama}" >> "$TABEL"
-                {
-                  printf '\n### %s (`%s`)\n\n' "$nama" "$repo"
-                  printf -- '- dipin permanen: `%s` (HEAD hulu: `%s`)\n' "${pin:0:9}" "${head:0:9}"
-                  printf -- '- **baris penahanan permanen** (ada di `%s`):\n' "$WF"
-                  printf -- '  ```\n  %s\n  ```\n' "$baris_selalu"
-                } >> "$RINCI"
-                echo 1 > /tmp/perlu_audit
-                continue
-              fi
+            # saat hulu melakukan force-push/rewrite riwayat. Kunci ini keputusan yang sudah
+            # final: bukan drift dan bukan PERLU AUDIT, jadi tidak menahan issue tetap terbuka.
+            if grep -qE "^# TAHAN ${pola_nama} SELALU([[:space:]].*)?$" "$WF"; then
+              printf '| %s | `%s` | `%s` | dikunci permanen | **DITAHAN PERMANEN** - dikunci di `%s` (`# TAHAN %s SELALU`) |\n' \
+                "$nama" "${pin:0:9}" "${head:0:9}" "${pin:0:9}" "${pola_nama}" >> "$TABEL"
+              continue
             fi
+
+            echo 1 > /tmp/ada_drift
 
             cmp_json=$(gh api "repos/$repo/compare/$pin...$ref" 2>/dev/null || true)
             status=$(echo "$cmp_json" | jq -r '.status // empty' 2>/dev/null || true)
@@ -244,14 +234,6 @@ jobs:
             while read -r baris_tahan; do
               [ -n "$baris_tahan" ] || continue
               sha_tahan=$(printf '%s' "$baris_tahan" | awk '{print $4}')
-              if [ "$sha_tahan" = "SELALU" ]; then
-                vonis="**DITAHAN PERMANEN** - dikunci permanen di \`${pin:0:9}\` (\`# TAHAN ${pola_nama} SELALU\`)"
-                echo 1 > /tmp/perlu_audit
-                aman=0
-                tahan_info="$baris_tahan"
-                ditahan=1
-                break
-              fi
               if ! printf '%s' "$sha_tahan" | grep -qxE '[0-9a-f]{40}'; then
                 vonis="**PERLU AUDIT** - baris \`# TAHAN\` rusak (field 4='${sha_tahan:-kosong}')"
                 echo 1 > /tmp/perlu_audit
@@ -288,7 +270,7 @@ jobs:
               tahan_info="$baris_tahan"
               ditahan=1
               break
-            done < <(tr -d '\r' < "$WF" | grep -E "^# TAHAN ${pola_nama} ([0-9a-f]{40}|SELALU)([[:space:]].*)?$" || true)
+            done < <(tr -d '\r' < "$WF" | grep -E "^# TAHAN ${pola_nama} [0-9a-f]{40}([[:space:]].*)?$" || true)
 
             printf '| %s | `%s` | `%s` | %s | %s |\n' \
               "$nama" "${pin:0:9}" "${head:0:9}" "$ket" "$vonis" >> "$TABEL"
@@ -437,7 +419,7 @@ jobs:
               printf '(POLA TAK KETEMU / GAGAL AMBIL / TAK BISA DIBANDINGKAN) atau pin '
               printf 'yang membawa SHA yang ditahan. Lihat kolom Status dan Vonis.\n'
             else
-              printf '\nSemua pin di HEAD dan semua aksi di rilis terbarunya. Tidak ada yang perlu dikerjakan.\n'
+              printf '\nSemua pin di HEAD (atau dikunci permanen) dan semua aksi di rilis terbarunya. Tidak ada yang perlu dikerjakan.\n'
             fi
           } > "$BODY"
 
@@ -457,9 +439,9 @@ jobs:
           if [ "$ADA_DRIFT" = "0" ] && [ "$PERLU_AUDIT" = "0" ] && [ "$AKSI_DRIFT" = "0" ]; then
             if [ -n "$nomor" ]; then
               gh issue comment "$nomor" --body-file "$BODY"
-              gh issue close "$nomor" --comment "Semua pin kembali di HEAD, ditutup otomatis."
+              gh issue close "$nomor" --comment "Semua pin kembali di HEAD (atau dikunci permanen), ditutup otomatis."
             fi
-            echo "Semua pin di HEAD - tidak ada issue yang dibuka."
+            echo "Semua pin di HEAD (atau dikunci permanen) - tidak ada issue yang dibuka."
           elif [ -n "$nomor" ]; then
             gh issue edit "$nomor" --body-file "$BODY"
             echo "Issue #$nomor diperbarui."
