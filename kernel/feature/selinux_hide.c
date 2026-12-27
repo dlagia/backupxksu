@@ -193,6 +193,7 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 		pr_info("ar->data: before: %s \n", ar->data);
 
 	avd_seqno = 1; // simple_transaction_set()
+	avd_flags &= ~AVD_FLAGS_PERMISSIVE; // module's permissive rules
 	ar->size = scnprintf(ar->data, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd_allowed, ff, avd_auditallow, avd_auditdeny, avd_seqno, avd_flags);
 
 	if (IS_ENABLED(CONFIG_KSU_DEBUG))

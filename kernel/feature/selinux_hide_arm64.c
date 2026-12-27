@@ -173,6 +173,7 @@ static inline void sh_swap_seqno(struct av_decision *avd)
 	if (!avd)
 		return;
 	avd->seqno = 1;
+	avd->flags &= ~AVD_FLAGS_PERMISSIVE; // module's permissive rules
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
