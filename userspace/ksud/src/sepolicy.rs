@@ -364,7 +364,7 @@ where
             continue;
         }
         if let Ok((rest, statement)) = PolicyStatement::parse(trimmed_line)
-            && rest.is_empty()
+            && (!strict || rest.is_empty() || rest.starts_with('#'))
         {
             statements.push(statement);
         } else if strict {
@@ -783,12 +783,23 @@ pub fn check_rule(policy: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::PolicyObject;
+    use super::{PolicyObject, parse_sepolicy};
 
     #[test]
     fn policy_object_from_str() {
         assert!(matches!("*".parse(), Ok(PolicyObject::All)));
         assert!(matches!("su".parse(), Ok(PolicyObject::One(v)) if v == b"su"));
         assert!("s\0u".parse::<PolicyObject>().is_err());
+    }
+
+    #[test]
+    fn trailing_text_after_rule() {
+        let comment = "allow su su file read # note";
+        assert_eq!(parse_sepolicy(comment, true).unwrap().len(), 1);
+        assert_eq!(parse_sepolicy(comment, false).unwrap().len(), 1);
+
+        let garbage = "allow su su file read write";
+        assert!(parse_sepolicy(garbage, true).is_err());
+        assert_eq!(parse_sepolicy(garbage, false).unwrap().len(), 1);
     }
 }
