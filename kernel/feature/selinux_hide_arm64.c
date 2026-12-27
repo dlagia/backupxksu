@@ -37,27 +37,29 @@ __attribute__((used)) struct page *sh_selinux_kernel_status_page(struct selinux_
 __attribute__((used)) struct page *sh_selinux_kernel_status_page(void)
 #endif
 {
+	// orig goes first, it takes the status lock
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
+	struct page *page = selinux_kernel_status_page(&selinux_state);
+#else
+	struct page *page = selinux_kernel_status_page();
+#endif
+	if (unlikely(!page))
+		return page;
+
 	if (unlikely(!ksu_selinux_hide_enabled))
-		goto orig_page;
+		return page;
 
 	if (!ksu_is_seccomp_enabled())
-		goto orig_page;
+		return page;
 
 	if (current_uid().val < 10000)
-		goto orig_page;
+		return page;
 
 	if (unlikely(!ksu_fake_status_page))
-		goto orig_page;
+		return page;
 
 	pr_info_ratelimited("selinux_hide: selinux_kernel_status_page: served fake_page\n");
 	return ksu_fake_status_page;
-
-orig_page:
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
-	return selinux_kernel_status_page(&selinux_state);
-#else
-	return selinux_kernel_status_page();
-#endif
 }
 
 static void patch_branch_sel_open_handle_status(void)
