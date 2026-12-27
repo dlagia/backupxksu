@@ -16,7 +16,7 @@ use regex_lite::Regex;
 use std::{
     collections::{BTreeMap, HashMap},
     env::var as env_var,
-    fs::{File, Permissions, canonicalize, remove_dir_all, set_permissions},
+    fs::{DirBuilder, File, Permissions, canonicalize, remove_dir_all, set_permissions},
     io::{Cursor, Read},
     path::{Path, PathBuf},
     process::Command,
@@ -29,7 +29,8 @@ use std::{
 
 use crate::defs::{MODULE_DIR, MODULE_UPDATE_DIR, UPDATE_FILE_NAME};
 use crate::module::ModuleType::{Active, All};
-use std::os::unix::{prelude::PermissionsExt, process::CommandExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 
 const INSTALLER_CONTENT: &str = include_str!("./installer.sh");
 const INSTALL_MODULE_SCRIPT: &str = concatcp!(
@@ -720,6 +721,37 @@ fn apply_updated_module(updated_module: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_module_dir(dir: &str) -> Result<()> {
+    const MODE: u32 = 0o755;
+
+    // A trailing slash would follow a directory symlink even with O_NOFOLLOW
+    let dir = dir.trim_end_matches('/');
+    DirBuilder::new()
+        .recursive(true)
+        .mode(MODE)
+        .create(dir)
+        .with_context(|| format!("Failed to create {dir}"))?;
+
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .with_context(|| format!("Failed to open {dir}"))?;
+    if file.metadata()?.permissions().mode() & 0o7777 != MODE {
+        file.set_permissions(Permissions::from_mode(MODE))
+            .with_context(|| format!("Failed to chmod {dir}"))?;
+    }
+    Ok(())
+}
+
+pub fn init_module_dirs() {
+    for dir in [MODULE_DIR, MODULE_UPDATE_DIR] {
+        if let Err(e) = ensure_module_dir(dir) {
+            warn!("{e:#}");
+        }
+    }
+}
+
 pub fn handle_updated_modules() -> Result<()> {
     foreach_module(ModuleType::Updated, |updated_module| {
         // One stuck module must not hold back the updates of the others
@@ -868,8 +900,9 @@ fn install_module_to_system(zip: &str) -> Result<String> {
         humansize::format_size(zip_uncompressed_size, humansize::DECIMAL)
     );
 
-    // Ensure module directory exists and set SELinux context
-    ensure_dir_exists(defs::MODULE_UPDATE_DIR)?;
+    // Ensure module directories exist and set SELinux context
+    ensure_module_dir(MODULE_DIR)?;
+    ensure_module_dir(MODULE_UPDATE_DIR)?;
     setsyscon(defs::MODULE_UPDATE_DIR)?;
 
     // Prepare target directory
@@ -1292,4 +1325,31 @@ pub fn get_managed_features() -> Result<HashMap<String, Vec<String>>> {
     })?;
 
     Ok(managed_features_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_dir_is_forced_to_0755() {
+        let base = std::env::temp_dir().join(format!("ksud-moddir-{}", std::process::id()));
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o7777;
+        let dir = base.join("modules");
+        let arg = format!("{}/", dir.display());
+
+        ensure_module_dir(&arg).unwrap();
+        set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        ensure_module_dir(&arg).unwrap();
+        assert_eq!(mode(&dir), 0o755);
+
+        // a symlink must not get its target chmodded
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        assert!(ensure_module_dir(&format!("{}/", link.display())).is_err());
+        assert_eq!(mode(&dir), 0o700);
+
+        remove_dir_all(&base).unwrap();
+    }
 }
