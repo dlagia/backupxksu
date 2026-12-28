@@ -291,11 +291,15 @@ mod android {
             return Ok(());
         }
 
-        let current_slot = Command::new(BOOTCTL_PATH)
+        let output = Command::new(BOOTCTL_PATH)
             .arg("get-current-slot")
-            .output()?
-            .stdout;
-        let current_slot = String::from_utf8(current_slot)?;
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "bootctl get-current-slot failed: {}",
+            output.status
+        );
+        let current_slot = String::from_utf8(output.stdout)?;
         let current_slot = current_slot.trim();
         let target_slot = i32::from(current_slot == "0");
 
