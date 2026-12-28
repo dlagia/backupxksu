@@ -4779,6 +4779,17 @@ jobs:
           sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 186/' Makefile
           grep -qx 'SUBLEVEL = 186' Makefile || { echo "ERROR: SUBLEVEL gagal diubah"; exit 1; }
           echo "SUBLEVEL: $ASLI -> 186"
+          # Lima tempat memperlihatkan LINUX_VERSION_CODE (sublevel 255) ke userspace: note
+          # vDSO, versi program BPF kprobe/uprobe, dan ioctl kapabilitas V4L2, media, CEC.
+          # Samakan dengan uname. Nilai globalnya tetap 255, cabang versi di kernel memakainya.
+          for V in arch/arm64/kernel/vdso/note.S kernel/bpf/syscall.c \
+                   drivers/media/v4l2-core/v4l2-ioctl.c drivers/media/media-device.c \
+                   drivers/media/cec/cec-api.c; do
+            N=$(grep -c 'LINUX_VERSION_CODE' "$V" || true)
+            test "$N" = "1" || { echo "ERROR: LINUX_VERSION_CODE di $V ketemu $N kali"; exit 1; }
+            sed -i 's/LINUX_VERSION_CODE/KERNEL_VERSION(4, 14, 186)/' "$V"
+          done
+          echo "OK: versi yang terlihat userspace 4.14.186"
 
       - name: Pra-compile - perbaikan build source MTK
         working-directory: kernel
@@ -5110,6 +5121,9 @@ jobs:
           REL="$(cat out/include/config/kernel.release 2>/dev/null || true)"
           test "$REL" = "4.14.186-perf" || { echo "ERROR: kernel.release='$REL' (harus 4.14.186-perf)"; exit 1; }
           grep -aq 'Linux version 4.14.186-perf ' out/vmlinux || { echo "ERROR: banner 4.14.186-perf tidak ada"; exit 1; }
+          # nhdr "Linux" + 0x040eba (4.14.186), little endian
+          LC_ALL=C grep -qaP 'Linux\x00\x00\x00\xba\x0e\x04\x00' out/arch/arm64/kernel/vdso/vdso.so || {
+            echo "ERROR: note versi vDSO bukan 4.14.186"; exit 1; }
 
           for obj in out/fs/susfs.o out/fs/susfs_ksu_glue.o out/fs/xxksu_susfs_lifecycle.o; do
             test -f "$obj" || { echo "ERROR: $obj tidak terbentuk"; exit 1; }
