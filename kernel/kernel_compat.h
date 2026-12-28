@@ -531,8 +531,8 @@ __weak void groups_sort(struct group_info *group_info)
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION (3, 17, 0)
-static inline u64 ksu_ktime_get_ns(void) { return ktime_to_ns(ktime_get()); }
-#define ktime_get_ns ksu_ktime_get_ns
+static inline u64 ksu_ktime_get_real_ns(void) { return ktime_to_ns(ktime_get_real()); }
+#define ktime_get_real_ns ksu_ktime_get_real_ns
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION (3, 4, 0)
