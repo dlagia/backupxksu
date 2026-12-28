@@ -535,6 +535,83 @@ static inline u64 ksu_ktime_get_real_ns(void) { return ktime_to_ns(ktime_get_rea
 #define ktime_get_real_ns ksu_ktime_get_real_ns
 #endif
 
+/**
+ * rename an open file over 'name' in the same directory
+ * vfs_rename since do_renameat2 is static on most of these, and it wants user pointers
+ */
+static int ksu_rename_over(struct file *fp, const char *name)
+{
+	struct dentry *old = fp->f_path.dentry;
+	int ret = mnt_want_write(fp->f_path.mnt);
+	if (ret)
+		return ret;
+
+	struct dentry *dir = dget_parent(old);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+	inode_lock_nested(d_inode(dir), I_MUTEX_PARENT);
+#else
+	mutex_lock_nested(&d_inode(dir)->i_mutex, I_MUTEX_PARENT);
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+	struct dentry *new = lookup_noperm(&(struct qstr)QSTR_INIT(name, strlen(name)), dir);
+#else
+	struct dentry *new = lookup_one_len(name, dir, strlen(name));
+#endif
+	if (IS_ERR(new)) {
+		ret = PTR_ERR(new);
+		goto out_unlock;
+	}
+
+	// someone moved or deleted it before we got the lock
+	if (d_unhashed(old) || old->d_parent != dir) {
+		ret = -ESTALE;
+		goto out_dput;
+	}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	struct renamedata rd = {
+		.old_dentry = old,
+		.new_dentry = new,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+		.old_parent = dir,
+		.new_parent = dir,
+#else
+		.old_dir = d_inode(dir),
+		.new_dir = d_inode(dir),
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+		.mnt_idmap = &nop_mnt_idmap,
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+		.old_mnt_idmap = &nop_mnt_idmap,
+		.new_mnt_idmap = &nop_mnt_idmap,
+#else
+		.old_mnt_userns = &init_user_ns,
+		.new_mnt_userns = &init_user_ns,
+#endif
+	};
+	ret = vfs_rename(&rd);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0)
+	ret = vfs_rename(d_inode(dir), old, d_inode(dir), new, nullptr, 0);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0)
+	ret = vfs_rename(d_inode(dir), old, d_inode(dir), new, nullptr);
+#else
+	ret = vfs_rename(d_inode(dir), old, d_inode(dir), new);
+#endif
+
+out_dput:
+	dput(new);
+out_unlock:
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+	inode_unlock(d_inode(dir));
+#else
+	mutex_unlock(&d_inode(dir)->i_mutex);
+#endif
+	dput(dir);
+	mnt_drop_write(fp->f_path.mnt);
+	return ret;
+}
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION (3, 4, 0)
 // this is okay for current use
 // #define vm_mmap(__unused, addr, len, prot, flag, offset) sys_mmap_pgoff(addr, len, prot, flag, 0, offset >> PAGE_SHIFT)

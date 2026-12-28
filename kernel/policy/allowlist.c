@@ -39,7 +39,10 @@ struct perm_data {
 static DEFINE_HASHTABLE(allow_list, ALLOW_LIST_BITS);
 static u16 allow_list_count = 0;
 
-#define KERNEL_SU_ALLOWLIST "/data/adb/ksu/.allowlist"
+#define KERNEL_SU_ALLOWLIST_NAME ".allowlist"
+#define KERNEL_SU_ALLOWLIST "/data/adb/ksu/" KERNEL_SU_ALLOWLIST_NAME
+
+static DEFINE_MUTEX(allow_list_file_mutex);
 
 void ksu_persistent_allow_list(void);
 
@@ -426,10 +429,11 @@ static void do_persistent_allow_list()
 	u32 version = FILE_FORMAT_VERSION;
 	struct perm_data *p = NULL;
 	loff_t off = 0;
-	int i;
+	int i, ret;
 
 	const struct cred *saved = override_creds(ksu_cred);
-	struct file *fp = filp_open(KERNEL_SU_ALLOWLIST, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	// the live file stays as is until the new one is complete on disk
+	struct file *fp = filp_open(KERNEL_SU_ALLOWLIST ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (IS_ERR(fp)) {
 		pr_err("save_allow_list create file failed: %ld\n", PTR_ERR(fp));
 		goto out;
@@ -446,12 +450,21 @@ static void do_persistent_allow_list()
 		goto close_file;
 	}
 
+	mutex_lock(&ksu_uid_policy_mutex);
 	hash_for_each (allow_list, i, p, list) {
 		if (kernel_write(fp, &p->profile, sizeof(p->profile), &off) != sizeof(p->profile)) {
+			mutex_unlock(&ksu_uid_policy_mutex);
 			pr_err("save_allow_list write profile failed.\n");
 			goto close_file;
 		}
 	}
+	mutex_unlock(&ksu_uid_policy_mutex);
+
+	ret = vfs_fsync(fp, 0);
+	if (!ret)
+		ret = ksu_rename_over(fp, KERNEL_SU_ALLOWLIST_NAME);
+	if (ret)
+		pr_err("save_allow_list replace failed, old file kept: %d\n", ret);
 
 close_file:
 	filp_close(fp, 0);
@@ -462,14 +475,13 @@ out:
 static int persistent_allow_list_pre(void *data)
 {
 	/**
-	 * repurpose the mutex they were holding on ksu_persistent_allow_list_fn
-	 * since all this does eventually is to call kernel_write
-	 * we hit two birds in one stone. exclusive io + exclusive kthread
+	 * exclusive io + exclusive kthread. not ksu_uid_policy_mutex, fsync is slow
+	 * and policy readers should not wait for it.
 	 * there wont be a single instance lock, but for what we need, its finee
 	 * we just let other threads stall.
 	 * 'mutex-trylock-fail-then-return' is detrimental here
 	 */
-	guarded_mutex_lock(&ksu_uid_policy_mutex);
+	guarded_mutex_lock(&allow_list_file_mutex);
 	pr_info("do_persistent_allow_list: pid: %d started\n", current->pid);
 	escape_to_root_forced(); // give permissions for everything
 	do_persistent_allow_list();
