@@ -81,6 +81,29 @@ static bool add_typeattribute(struct policydb *db, const char *type, const char 
 
 #define avtab_for_each(avtab, cur) ksu_hash_for_each(avtab.htable, avtab.nslot, cur)
 
+// security_read_policy() allocates db->len and policydb_write() returns -EINVAL when that is too small
+// ref: https://github.com/tiann/KernelSU/issues/4145
+#define EBITMAP_NODE_LEN (sizeof(u32) + sizeof(u64))
+
+static int policydb_set_bit(struct policydb *db, struct ebitmap *e, unsigned long bit, int value)
+{
+	// ebitmap_write() emits one node per used 64-bit unit
+	if (value && !ebitmap_get_bit(e, bit))
+		db->len += EBITMAP_NODE_LEN;
+
+	return ebitmap_set_bit(e, bit, value);
+}
+
+static void policydb_grow_type(struct policydb *db, const char *name)
+{
+	// type_write()
+	db->len += sizeof(u32) * 4 + strlen(name);
+	// its own type_attr_map, ebitmap header and one node
+	db->len += sizeof(u32) * 3 + EBITMAP_NODE_LEN;
+	// one bit on every role
+	db->len += db->p_roles.nprim * EBITMAP_NODE_LEN;
+}
+
 static struct avtab_node *get_avtab_node(struct policydb *db,
 					 struct avtab_key *key,
 					 struct avtab_extended_perms *xperms)
@@ -123,7 +146,7 @@ static struct avtab_node *get_avtab_node(struct policydb *db,
 		if (!node)
 			return NULL;
 
-		// extra size: add_type() can grow policy without updating db->len
+		// extra size: db->len only has to be an upper bound
 		int grow_size = sizeof(struct avtab_key);
 		grow_size += sizeof(struct avtab_datum);
 		if (key->specified & AVTAB_XPERMS) {
@@ -660,6 +683,8 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
 		}
 	}
 
+	// filename_write_helper(), worst case is a new key with one datum
+	db->len += sizeof(u32) * 8 + EBITMAP_NODE_LEN + strlen(o);
 	db->compat_filename_trans_count++;
 	return ebitmap_set_bit(&trans->stypes, src->value - 1, 1) == 0;
 #else // < 5.7.0, has no filename_trans_key, but struct filename_trans
@@ -695,6 +720,8 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
 			pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
 			goto free_name;
 		}
+		// filename_write_helper()
+		db->len += sizeof(u32) * 5 + strlen(o);
 	} else {
 		trans->otype = def->value;
 	}
@@ -808,6 +835,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	db->p_types.nprim = value;
+	policydb_grow_type(db, type_name);
 	kvfree(db->type_attr_map_array);
 	db->type_attr_map_array = new_type_attr_map_array;
 	ebitmap_init(&db->type_attr_map_array[value - 1]);
@@ -869,6 +897,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	db->p_types.nprim = value;
+	policydb_grow_type(db, type_name);
 	kvfree(db->type_attr_map_array);
 	db->type_attr_map_array = new_type_attr_map_array;
 	ebitmap_init(&db->type_attr_map_array[value - 1]);
@@ -934,6 +963,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	db->p_types.nprim = value;
+	policydb_grow_type(db, type_name);
 	kfree(db->type_attr_map);
 	db->type_attr_map = new_type_attr_map;
 	ebitmap_init(&db->type_attr_map[value - 1], HISI_SELINUX_EBITMAP_RO);
@@ -1008,6 +1038,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
 	}
 
 	db->p_types.nprim = value;
+	policydb_grow_type(db, type_name);
 
 	int j;
 	void *old_elem;
@@ -1096,8 +1127,8 @@ static bool set_type_state(struct policydb *db, const char *type_name,
 		ksu_hashtab_for_each(db->p_types.table, node)
 		{
 			type = (struct type_datum *)(node->datum);
-			if (ebitmap_set_bit(&db->permissive_map, type->value,
-					    permissive))
+			if (policydb_set_bit(db, &db->permissive_map, type->value,
+					     permissive))
 				pr_info("Could not set bit in permissive map\n");
 		};
 	} else {
@@ -1107,8 +1138,8 @@ static bool set_type_state(struct policydb *db, const char *type_name,
 			pr_info("type %s does not exist\n", type_name);
 			return false;
 		}
-		if (ebitmap_set_bit(&db->permissive_map, type->value,
-				    permissive)) {
+		if (policydb_set_bit(db, &db->permissive_map, type->value,
+				     permissive)) {
 			pr_info("Could not set bit in permissive map\n");
 			return false;
 		}
@@ -1127,7 +1158,7 @@ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type,
 	struct ebitmap *sattr =
 		flex_array_get(db->type_attr_map_array, type->value - 1);
 #endif
-	ebitmap_set_bit(sattr, attr->value - 1, 1);
+	policydb_set_bit(db, sattr, attr->value - 1, 1);
 
 	struct hashtab_node *node;
 	struct constraint_node *n;
@@ -1140,8 +1171,8 @@ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type,
 				if (e->expr_type == CEXPR_NAMES &&
 				    ebitmap_get_bit(&e->type_names->types,
 						    attr->value - 1)) {
-					ebitmap_set_bit(&e->names,
-							type->value - 1, 1);
+					policydb_set_bit(db, &e->names,
+							 type->value - 1, 1);
 				}
 			}
 		}
