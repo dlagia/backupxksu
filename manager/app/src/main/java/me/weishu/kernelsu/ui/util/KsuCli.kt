@@ -369,7 +369,7 @@ sealed class LkmSelection : Parcelable {
 
 private fun writeLkmFile(lkm: LkmSelection): File? {
     if (lkm !is LkmSelection.LkmUri) return null
-    val input = ksuApp.contentResolver.openInputStream(lkm.uri) ?: return null
+    val input = ksuApp.contentResolver.openInputStream(lkm.uri) ?: throw IOException("Cannot open ${lkm.uri}")
     val file = File(ksuApp.cacheDir, "kernelsu-tmp-lkm.ko")
     input.use { stream ->
         file.outputStream().use { output -> stream.copyTo(output) }
@@ -398,20 +398,18 @@ fun installBoot(
     onStdout: (String) -> Unit,
     onStderr: (String) -> Unit,
 ): FlashResult {
-    val resolver = ksuApp.contentResolver
-
-    val bootFile = bootUri?.let { uri ->
-        resolver.openInputStream(uri)?.use { input ->
-            val bootFile = File(ksuApp.cacheDir, "boot.img")
-            bootFile.outputStream().use { output ->
-                input.copyTo(output)
-            }
-            bootFile
-        }
-    }
+    val bootFile = bootUri?.let { File(ksuApp.cacheDir, "boot.img") }
 
     var lkmFile: File? = null
     val result = try {
+        if (bootUri != null && bootFile != null) {
+            // An unreadable image must fail here: without -b, ksud flashes this device.
+            val input = ksuApp.contentResolver.openInputStream(bootUri) ?: throw IOException("Cannot open $bootUri")
+            input.use { stream ->
+                bootFile.outputStream().use { output -> stream.copyTo(output) }
+            }
+        }
+
         var cmd = "boot-patch"
 
         cmd += if (bootFile == null) {
@@ -444,6 +442,8 @@ fun installBoot(
         }
 
         flashWithIO("${getKsuDaemonPath()} $cmd", onStdout, onStderr)
+    } catch (e: Exception) {
+        return FlashResult(-1, e.message ?: "Failed to patch boot image", false)
     } finally {
         bootFile?.delete()
         lkmFile?.delete()
@@ -537,6 +537,8 @@ fun downloadBoot(
         cmd += " -o ${downloadsDir.absolutePath.shellQuote()}"
 
         flashWithIO(cmd, onStdout, onStderr)
+    } catch (e: Exception) {
+        return FlashResult(-1, e.message ?: "Failed to patch boot image", false)
     } finally {
         lkmFile?.delete()
         bootFile.delete()
