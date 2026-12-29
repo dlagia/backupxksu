@@ -3951,6 +3951,8 @@ jobs:
           #     inode asli, jadi tabrakan hash membuat berkas rule tampil sebagai berkas asli.
           #   - nm_add_rule_locked() gagal: ref node->parent basi dilepas (kebocoran).
           #   - lseek: SEEK_CUR memakai posisi berkas virtual (regresi v2.4.0).
+          #   - seekdir ke entri virtual: posisinya di atas s_maxbytes, jadi llseek bawaan
+          #     f2fs/squashfs/erofs menjawab EINVAL (dari hulu fe88e3d).
           #   - setattr: ATTR_FILE dibuang, fuse akan salah membaca private_data berkas virtual.
           #   - tmpfs/ramfs/debugfs (simple_lookup): dcache adalah satu-satunya direktori.
           #     Entri asli yang tertutup rule ditandai, lalu dikembalikan saat rule hilang
@@ -4154,6 +4156,37 @@ jobs:
                "        loff_t ret;\n"
                "        real_file->f_pos = file->f_pos;\n"
                "        ret = vfs_llseek(real_file, offset, whence);\n"),
+          ])
+
+          tambal(C, "seekdir ke entri virtual di f2fs, squashfs, dan erofs", "nm_hijacked_dir_llseek", [
+              ("static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)\n{\n",
+               "/* Our readdir positions are above s_maxbytes, the native ->llseek would refuse them */\n"
+               "static loff_t nm_hijacked_dir_llseek(struct file *file, loff_t offset, int whence)\n"
+               "{\n"
+               "    const struct file_operations *orig_fop;\n"
+               "    struct nm_dir_ops *nm_fop;\n"
+               "    struct nm_node *node;\n"
+               "    bool ours = false;\n"
+               "\n"
+               "    rcu_read_lock();\n"
+               "    orig_fop = rcu_dereference(file->f_op);\n"
+               "    if ((nm_fop = nm_get_nm_fop(orig_fop))) {\n"
+               "        orig_fop = nm_fop->orig_fop;\n"
+               "        node = rcu_dereference(nm_fop->node);\n"
+               "        ours = whence == SEEK_SET && nm_is_virtual_pos(offset) && node && READ_ONCE(node->readdir_count);\n"
+               "    }\n"
+               "    rcu_read_unlock();\n"
+               "\n"
+               "    if (!ours || nm_is_uid_blocked(current_fsuid().val)) return orig_fop->llseek(file, offset, whence);\n"
+               "    file->f_pos = offset;\n"
+               "    file->f_version = 0;\n"
+               "    return offset;\n"
+               "}\n"
+               "\n"
+               "static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)\n{\n"),
+              ("        ops->fake_fop.owner = THIS_MODULE;\n",
+               "        ops->fake_fop.owner = THIS_MODULE;\n"
+               "        if (iterate && fop->llseek) ops->fake_fop.llseek = nm_hijacked_dir_llseek;\n"),
           ])
 
           tambal(C, "setattr tidak meneruskan ia_file virtual ke FS backing",
