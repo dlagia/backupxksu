@@ -21,6 +21,7 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -101,7 +102,13 @@ internal suspend fun prepareWebView(
         webUIState.modDir = "/data/adb/modules/${moduleId}"
 
         val shell = createRootShell(true)
-        webUIState.rootShell = shell
+        try {
+            // dispose() runs on Main and may already be done, so hand the shell over there.
+            withContext(Dispatchers.Main) { webUIState.rootShell = shell }
+        } catch (e: CancellationException) {
+            runCatching { shell.close() }
+            throw e
+        }
 
         withContext(Dispatchers.Main) {
             activity.setTaskDescription(activity.getString(R.string.app_name) + " - ${moduleInfo.name}")
