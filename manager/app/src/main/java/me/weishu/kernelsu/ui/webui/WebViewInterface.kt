@@ -46,16 +46,12 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
-import java.util.Collections
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 
 class WebViewInterface(private val state: WebUIState) {
     private val webView get() = state.webView
     private val modDir get() = state.modDir
-    private val activeShells = Collections.newSetFromMap(ConcurrentHashMap<Shell, Boolean>())
-    @Volatile
-    private var destroyed = false
+    private val activeShells = OwnedResources<Shell>()
 
     // loadUrl("javascript:...") is subject to Chromium's URL length limit and URL-decodes the payload.
     private fun evaluateJavascript(script: String) {
@@ -131,13 +127,7 @@ class WebViewInterface(private val state: WebUIState) {
         }
 
         val shell = createRootShell(true)
-        activeShells.add(shell)
-        // destroy() may have run while the shell was starting and will not see this one.
-        if (destroyed) {
-            activeShells.remove(shell)
-            runCatching { shell.close() }
-            return
-        }
+        if (!activeShells.add(shell)) return
 
         val emitData = fun(name: String, data: String) {
             val jsCode =
@@ -279,10 +269,7 @@ class WebViewInterface(private val state: WebUIState) {
     fun pm() = KsuPm
 
     fun destroy() {
-        destroyed = true
-        val shells = activeShells.toList()
-        activeShells.clear()
-        shells.forEach { runCatching { it.close() } }
+        activeShells.closeAll()
         KsuIO.destroy()
     }
 }

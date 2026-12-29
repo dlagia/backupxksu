@@ -30,6 +30,7 @@ import okhttp3.OkHttpClient
 import org.json.JSONArray
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
@@ -367,14 +368,26 @@ sealed class LkmSelection : Parcelable {
     data object KmiNone : LkmSelection()
 }
 
+/**
+ * Copies a file the user picked. A provider may answer null instead of throwing; that must fail
+ * here, because without -b or -m ksud flashes this device or uses another LKM.
+ */
+internal fun copyPicked(input: InputStream?, target: File): File {
+    if (input == null) throw IOException("Cannot open the selected file")
+    try {
+        input.use { stream ->
+            target.outputStream().use { output -> stream.copyTo(output) }
+        }
+    } catch (e: IOException) {
+        target.delete()
+        throw e
+    }
+    return target
+}
+
 private fun writeLkmFile(lkm: LkmSelection): File? {
     if (lkm !is LkmSelection.LkmUri) return null
-    val input = ksuApp.contentResolver.openInputStream(lkm.uri) ?: throw IOException("Cannot open ${lkm.uri}")
-    val file = File(ksuApp.cacheDir, "kernelsu-tmp-lkm.ko")
-    input.use { stream ->
-        file.outputStream().use { output -> stream.copyTo(output) }
-    }
-    return file
+    return copyPicked(ksuApp.contentResolver.openInputStream(lkm.uri), File(ksuApp.cacheDir, "kernelsu-tmp-lkm.ko"))
 }
 
 private fun bootPatchFlags(
@@ -398,16 +411,11 @@ fun installBoot(
     onStdout: (String) -> Unit,
     onStderr: (String) -> Unit,
 ): FlashResult {
-    val bootFile = bootUri?.let { File(ksuApp.cacheDir, "boot.img") }
-
+    var bootFile: File? = null
     var lkmFile: File? = null
     val result = try {
-        if (bootUri != null && bootFile != null) {
-            // An unreadable image must fail here: without -b, ksud flashes this device.
-            val input = ksuApp.contentResolver.openInputStream(bootUri) ?: throw IOException("Cannot open $bootUri")
-            input.use { stream ->
-                bootFile.outputStream().use { output -> stream.copyTo(output) }
-            }
+        bootFile = bootUri?.let {
+            copyPicked(ksuApp.contentResolver.openInputStream(it), File(ksuApp.cacheDir, "boot.img"))
         }
 
         var cmd = "boot-patch"
