@@ -216,7 +216,10 @@ pub fn soft_reboot() -> Result<()> {
     terminate_waitsys(&mut waitsys);
 
     info!("post-fs-data");
-    on_post_fs_data()?;
+    // The framework is already stopped: returning here would skip `start` and leave a black screen
+    if let Err(e) = on_post_fs_data() {
+        error!("post-fs-data failed: {e:#}");
+    }
     info!("start");
     let status = Command::new("start").status().context("start failed")?;
     if !status.success() {
