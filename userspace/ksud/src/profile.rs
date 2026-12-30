@@ -1,4 +1,4 @@
-use crate::utils::ensure_dir_exists;
+use crate::utils::{ensure_dir_exists, replace_atomic};
 use crate::{defs, sepolicy};
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ fn profile_path(dir: &str, name: &str) -> Result<PathBuf> {
 pub fn set_sepolicy(pkg: &str, policy: String) -> Result<()> {
     let policy_file = profile_path(defs::PROFILE_SELINUX_DIR, pkg)?;
     ensure_dir_exists(defs::PROFILE_SELINUX_DIR)?;
-    std::fs::write(&policy_file, policy)?;
+    replace_atomic(&policy_file, |tmp| Ok(std::fs::write(tmp, policy)?))?;
     sepolicy::apply_file(&policy_file)?;
     Ok(())
 }
@@ -34,8 +34,7 @@ pub fn get_sepolicy(pkg: &str) -> Result<()> {
 pub fn set_template(id: &str, template: String) -> Result<()> {
     let template_file = profile_path(defs::PROFILE_TEMPLATE_DIR, id)?;
     ensure_dir_exists(defs::PROFILE_TEMPLATE_DIR)?;
-    std::fs::write(template_file, template)?;
-    Ok(())
+    replace_atomic(&template_file, |tmp| Ok(std::fs::write(tmp, template)?))
 }
 
 pub fn get_template(id: &str) -> Result<()> {

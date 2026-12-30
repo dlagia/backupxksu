@@ -22,10 +22,7 @@ use std::{
     process::Command,
     time::Instant,
 };
-use std::{
-    fs::{copy, rename},
-    io::Write,
-};
+use std::{fs::rename, io::Write};
 
 use crate::defs::{MODULE_DIR, MODULE_UPDATE_DIR, UPDATE_FILE_NAME};
 use crate::module::ModuleType::{Active, All};
@@ -41,41 +38,6 @@ const INSTALL_MODULE_SCRIPT: &str = concatcp!(
     "exit 0",
     "\n"
 );
-
-/// Copy `src` over `dst` without ever leaving a truncated or zero-filled
-/// `dst` behind: write a sibling temp file, fsync it, then rename it into
-/// place. A plain copy truncates the live module.prop first, so a crash or
-/// forced reboot right after installing can leave a file that keeps its size
-/// but lost its contents (tiann/KernelSU#3994).
-fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
-    let file_name = dst
-        .file_name()
-        .with_context(|| format!("{} has no file name", dst.display()))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(".tmp");
-    let tmp = dst.with_file_name(tmp_name);
-    let staged = copy(src, &tmp)
-        .with_context(|| format!("Failed to copy {} -> {}", src.display(), tmp.display()))
-        .and_then(|_| {
-            File::open(&tmp)
-                .and_then(|f| f.sync_all())
-                .with_context(|| format!("Failed to sync {}", tmp.display()))
-        })
-        .and_then(|()| {
-            rename(&tmp, dst)
-                .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), dst.display()))
-        });
-    if staged.is_err() {
-        // do not leave a half-written temp file next to the live module.prop
-        std::fs::remove_file(&tmp).ok();
-    }
-    staged?;
-    if let Some(parent) = dst.parent() {
-        File::open(parent).and_then(|f| f.sync_all()).ok();
-    }
-    Ok(())
-}
 
 /// Validate module_id format and security
 /// Module ID must match: ^[a-zA-Z][a-zA-Z0-9._-]+$

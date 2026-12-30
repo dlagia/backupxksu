@@ -102,16 +102,59 @@ pub fn ensure_binary<T: AsRef<Path>>(
         )
     })?)?;
 
-    if let Err(e) = remove_file(path.as_ref())
+    replace_atomic(path.as_ref(), |tmp| {
+        write(tmp, contents)?;
+        set_permissions(tmp, Permissions::from_mode(0o755))?;
+        Ok(())
+    })
+}
+
+/// Replace `dst` without ever leaving a missing, truncated or zero-filled
+/// `dst` behind: `fill` writes a sibling temp file, which is fsynced and then
+/// renamed into place. A plain write truncates the live file first, so a full
+/// disk, a crash or a forced reboot can leave a file that is empty or keeps
+/// its size but lost its contents (tiann/KernelSU#3994).
+pub fn replace_atomic(dst: &Path, fill: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let file_name = dst
+        .file_name()
+        .with_context(|| format!("{} has no file name", dst.display()))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(".tmp");
+    let tmp = dst.with_file_name(tmp_name);
+    // a leftover of an interrupted run must not lend its mode or link target
+    if let Err(e) = remove_file(&tmp)
         && e.kind() != NotFound
     {
-        return Err(Error::from(e))
-            .with_context(|| format!("failed to unlink {}", path.as_ref().display()));
+        return Err(Error::from(e)).with_context(|| format!("failed to unlink {}", tmp.display()));
     }
-
-    write(&path, contents)?;
-    set_permissions(&path, Permissions::from_mode(0o755))?;
+    let staged = fill(&tmp)
+        .with_context(|| format!("Failed to write {}", tmp.display()))
+        .and_then(|()| {
+            File::open(&tmp)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("Failed to sync {}", tmp.display()))
+        })
+        .and_then(|()| {
+            std::fs::rename(&tmp, dst)
+                .with_context(|| format!("Failed to rename {} -> {}", tmp.display(), dst.display()))
+        });
+    if staged.is_err() {
+        // do not leave a half-written temp file next to the live one
+        remove_file(&tmp).ok();
+    }
+    staged?;
+    if let Some(parent) = dst.parent() {
+        File::open(parent).and_then(|f| f.sync_all()).ok();
+    }
     Ok(())
+}
+
+pub fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
+    replace_atomic(dst, |tmp| {
+        std::fs::copy(src, tmp).with_context(|| format!("Failed to copy {}", src.display()))?;
+        Ok(())
+    })
 }
 
 unsafe extern "C" fn property_read_callback(
@@ -232,14 +275,13 @@ fn link_ksud_to_bin() -> Result<()> {
 
 pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Result<()> {
     ensure_dir_exists(defs::ADB_DIR)?;
-    let _ = std::fs::remove_file(defs::DAEMON_PATH);
-    std::fs::copy(
+    // The old ksud must stay in place until the new one is complete, su and init need it
+    replace_atomic(Path::new(defs::DAEMON_PATH), |tmp| {
         // We should use /proc/self/exe, DO NOT resolve the real path
         // So that if someone execute /data/adb/ksud install, ksud won't be removed unexpectedly
-        "/proc/self/exe",
-        defs::DAEMON_PATH,
-    )?;
-    restorecon::lsetfilecon(defs::DAEMON_PATH, restorecon::KSU_CON)?;
+        std::fs::copy("/proc/self/exe", tmp)?;
+        restorecon::lsetfilecon(tmp, restorecon::KSU_CON)
+    })?;
     // install binary assets
     assets::ensure_binaries(false).with_context(|| "Failed to extract assets")?;
 
@@ -247,13 +289,7 @@ pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Resul
 
     if let Some(libadbroot) = libadbroot {
         ensure_dir_exists(defs::LIBRARY_DIR)?;
-        let tmp_path = format!("{}.tmp", defs::LIBADBROOT_PATH);
-        std::fs::copy(&libadbroot, &tmp_path)
-            .with_context(|| format!("Failed to copy {} -> {tmp_path}", libadbroot.display()))?;
-        std::fs::rename(&tmp_path, defs::LIBADBROOT_PATH).with_context(|| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("Failed to install {}", defs::LIBADBROOT_PATH)
-        })?;
+        copy_atomic(&libadbroot, Path::new(defs::LIBADBROOT_PATH))?;
     }
 
     if let Some(data_path) = data_path {
@@ -267,7 +303,7 @@ pub fn install(libadbroot: Option<PathBuf>, data_path: Option<PathBuf>) -> Resul
                     if name.starts_with(defs::KSU_BACKUP_FILE_PREFIX)
                         && std::fs::rename(ent.path(), &target).is_err()
                     {
-                        std::fs::copy(ent.path(), &target).with_context(|| {
+                        copy_atomic(&ent.path(), Path::new(&target)).with_context(|| {
                             format!("failed to move {} -> {target}", ent.path().display())
                         })?;
                         log::info!("move boot backup {name}");
@@ -404,5 +440,36 @@ pub fn detach_process_group(use_init_pgrp: bool) {
     }
     if let Err(e2) = setpgid(None, None) {
         log::error!("failed to set process group: {e2:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_atomic_keeps_old_file_on_failure() {
+        let base = std::env::temp_dir().join(format!("ksud-atomic-{}", std::process::id()));
+        create_dir_all(&base).unwrap();
+        let dst = base.join("busybox");
+        let entries = || base.read_dir().unwrap().count();
+
+        ensure_binary(&dst, b"old", false).unwrap();
+        // interrupted run left a temp file behind
+        write(base.join(".busybox.tmp"), b"junk").unwrap();
+        let failed = replace_atomic(&dst, |tmp| {
+            write(tmp, b"ne")?;
+            bail!("disk full")
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+        assert_eq!(entries(), 1);
+
+        ensure_binary(&dst, b"new", false).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert_eq!(dst.metadata().unwrap().permissions().mode() & 0o7777, 0o755);
+        assert_eq!(entries(), 1);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
