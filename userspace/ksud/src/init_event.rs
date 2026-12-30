@@ -75,7 +75,10 @@ pub fn on_post_fs_data() -> Result<()> {
 
     let module_dir = defs::MODULE_DIR;
 
-    assets::ensure_binaries(true).with_context(|| "Failed to extract bin assets")?;
+    // Returning here on a full /data would also skip disabling the modules in safe mode
+    if let Err(e) = assets::ensure_binaries(true) {
+        warn!("Failed to extract bin assets: {e:#}");
+    }
 
     crate::hot_install::clean_trash();
 

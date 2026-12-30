@@ -654,32 +654,19 @@ pub fn regenerate_preinit() -> Result<()> {
     rc.and(preinit)
 }
 
-fn apply_updated_module(updated_module: &Path) -> Result<()> {
-    let Some(name) = updated_module.file_name() else {
-        return Ok(());
-    };
-
-    let module_dir = Path::new(MODULE_DIR).join(name);
-    let mut disabled = false;
-    let mut removed = false;
+fn apply_updated_module(updated_module: &Path, module_dir: &Path) -> Result<()> {
     if module_dir.exists() {
-        // If the old module is disabled, we need to also disable the new one
-        disabled = module_dir.join(defs::DISABLE_FILE_NAME).exists();
-        removed = module_dir.join(defs::REMOVE_FILE_NAME).exists();
-        remove_dir_all(&module_dir)?;
-    }
-    rename(updated_module, &module_dir)?;
-    if removed {
-        let path = module_dir.join(defs::REMOVE_FILE_NAME);
-        if let Err(e) = ensure_file_exists(&path) {
-            warn!("Failed to create {}: {e}", path.display());
+        // Carry the old state over before the old module goes away: a full disk or a power loss
+        // in between must not bring back a module the user has disabled or removed
+        for flag in [defs::REMOVE_FILE_NAME, defs::DISABLE_FILE_NAME] {
+            if module_dir.join(flag).exists() {
+                ensure_file_exists(updated_module.join(flag))?;
+                break;
+            }
         }
-    } else if disabled {
-        let path = module_dir.join(defs::DISABLE_FILE_NAME);
-        if let Err(e) = ensure_file_exists(&path) {
-            warn!("Failed to create {}: {e}", path.display());
-        }
+        remove_dir_all(module_dir)?;
     }
+    rename(updated_module, module_dir)?;
     Ok(())
 }
 
@@ -716,9 +703,12 @@ pub fn init_module_dirs() {
 
 pub fn handle_updated_modules() -> Result<()> {
     foreach_module(ModuleType::Updated, |updated_module| {
+        let Some(name) = updated_module.file_name() else {
+            return Ok(());
+        };
         // One stuck module must not hold back the updates of the others
-        if let Err(e) = apply_updated_module(updated_module) {
-            warn!("Failed to update {}: {e}", updated_module.display());
+        if let Err(e) = apply_updated_module(updated_module, &Path::new(MODULE_DIR).join(name)) {
+            warn!("Failed to update {}: {e:#}", updated_module.display());
         }
         Ok(())
     })
@@ -1311,6 +1301,30 @@ mod tests {
         set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
         assert!(ensure_module_dir(&format!("{}/", link.display())).is_err());
         assert_eq!(mode(&dir), 0o700);
+
+        remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn update_keeps_module_disabled() {
+        let base = std::env::temp_dir().join(format!("ksud-update-{}", std::process::id()));
+        let (new, live) = (base.join("new"), base.join("live"));
+        let disabled = live.join(defs::DISABLE_FILE_NAME);
+        std::fs::create_dir_all(&live).unwrap();
+        File::create(&disabled).unwrap();
+
+        // the marker cannot be created: the old, disabled module has to stay
+        let blocker = new.join(defs::DISABLE_FILE_NAME);
+        std::fs::create_dir_all(&blocker).unwrap();
+        assert!(apply_updated_module(&new, &live).is_err());
+        assert!(disabled.is_file());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        File::create(new.join("module.prop")).unwrap();
+        apply_updated_module(&new, &live).unwrap();
+        assert!(disabled.is_file());
+        assert!(live.join("module.prop").is_file());
+        assert!(!new.exists());
 
         remove_dir_all(&base).unwrap();
     }
