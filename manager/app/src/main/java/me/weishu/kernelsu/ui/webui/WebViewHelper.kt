@@ -38,7 +38,6 @@ import java.io.File
 private const val WEB_DOMAIN = "mui.kernelsu.org"
 private const val KSU_SCHEME = "ksu"
 private const val ICON_HOST = "icon"
-private const val INTERNAL_BLOB_DOWNLOAD_HOST = "blob-download.kernelsu.internal"
 
 // Workaround: https://chromium-review.googlesource.com/c/chromium/src/+/9053421
 private const val RETAIN_BRIDGE_WRAPPERS = """
@@ -136,8 +135,6 @@ internal suspend fun prepareWebView(
             webView.webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                     val url = request.url
-
-                    webUIState.downloadInterface?.blobDownloads?.shouldInterceptRequest(request)?.let { return it }
 
                     if (url.scheme.equals(KSU_SCHEME, ignoreCase = true) && url.host.equals(ICON_HOST, ignoreCase = true)) {
                         val packageName = url.path?.substring(1)
@@ -248,9 +245,7 @@ internal suspend fun prepareWebView(
                 )
             }
             webView.setDownloadListener { url, _, _, _, _ ->
-                if (Uri.parse(url).host != INTERNAL_BLOB_DOWNLOAD_HOST) {
-                    downloadInterface.openExternal(url)
-                }
+                downloadInterface.openExternal(url)
             }
             webView.evaluateJavascript(loadDownloadJs(activity), null)
             webUIState.uiEvent = WebUIEvent.WebViewReady

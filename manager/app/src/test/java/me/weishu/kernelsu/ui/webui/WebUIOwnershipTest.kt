@@ -3,6 +3,7 @@ package me.weishu.kernelsu.ui.webui
 import me.weishu.kernelsu.ui.webui.file.KsuIO
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -54,12 +55,17 @@ class WebUIOwnershipTest {
     fun closingOneWebUiKeepsDownloadsOfTheOther() {
         val first = BlobDownloadHandler()
         val second = BlobDownloadHandler()
-        first.registerBlobDownload("a", null, cache.root)
-        val id = second.registerBlobDownload("b", null, cache.root).substringAfterLast('/')
+        first.registerBlobDownload("a", cache.root)
+        val id = second.registerBlobDownload("b", cache.root)
         first.destroy()
         assertEquals(1, cache.root.list()!!.size)
-        assertTrue(second.completeDownload(id))
-        assertEquals("", first.registerBlobDownload("late", null, cache.root))
+        val done = second.completeDownload(id)
+        assertEquals("b", done?.fileName)
+        assertNull(second.completeDownload(id))
+        second.destroy()
+        // The save that took the file over is still reading it
+        assertTrue(done!!.tempFile.exists())
+        assertEquals("", first.registerBlobDownload("late", cache.root))
         assertEquals(1, cache.root.list()!!.size)
     }
 }

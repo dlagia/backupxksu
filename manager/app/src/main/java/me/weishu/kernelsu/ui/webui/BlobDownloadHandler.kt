@@ -2,27 +2,20 @@ package me.weishu.kernelsu.ui.webui
 
 import android.util.Base64
 import android.util.Log
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FilterInputStream
 import java.io.IOException
-import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Handles blob downloads by spooling chunks to a temporary file before WebView
- * requests the generated internal URL. One per WebUI: closing one must not drop
- * the downloads of another that is still open.
+ * Handles blob downloads by spooling chunks to a temporary file, which is then
+ * saved like any other download. One per WebUI: closing one must not drop the
+ * downloads of another that is still open.
  */
 class BlobDownloadHandler {
     private companion object {
-        const val BLOB_DOWNLOAD_HOST = "blob-download.kernelsu.internal"
         const val STALE_THRESHOLD_MS = 5 * 60 * 1000L
     }
 
@@ -32,22 +25,19 @@ class BlobDownloadHandler {
     @Volatile
     private var closed = false
 
-    private data class PendingDownload(
+    class PendingDownload(
         val fileName: String,
-        val mimeType: String?,
         val tempFile: File,
-        val outputStream: OutputStream,
-        val createdAt: Long = System.currentTimeMillis(),
-        @Volatile var completed: Boolean = false,
+        internal val outputStream: OutputStream,
+        internal val createdAt: Long = System.currentTimeMillis(),
     )
 
-    /** Register a new blob download session and return its internal URL, or "" once the WebUI is gone. */
-    fun registerBlobDownload(fileName: String, mimeType: String?, cacheDir: File): String {
+    /** Register a new blob download session and return its id, or "" once the WebUI is gone. */
+    fun registerBlobDownload(fileName: String, cacheDir: File): String {
         val downloadId = UUID.randomUUID().toString()
         val tempFile = File.createTempFile("ksu-blob-", ".download", cacheDir)
         pendingDownloads[downloadId] = PendingDownload(
             fileName = fileName,
-            mimeType = mimeType,
             tempFile = tempFile,
             outputStream = tempFile.outputStream().buffered(64 * 1024),
         )
@@ -62,7 +52,7 @@ class BlobDownloadHandler {
             cleanupStaleDownloads()
         }
 
-        return "https://$BLOB_DOWNLOAD_HOST/$downloadId"
+        return downloadId
     }
 
     /** Write one base64 encoded chunk to the session. */
@@ -70,7 +60,6 @@ class BlobDownloadHandler {
         val download = pendingDownloads[downloadId] ?: return false
         return try {
             synchronized(download) {
-                if (download.completed) return false
                 download.outputStream.write(Base64.decode(base64Chunk, Base64.DEFAULT))
             }
             true
@@ -81,53 +70,23 @@ class BlobDownloadHandler {
         }
     }
 
-    /** Mark the download complete and make the spooled file available to WebView. */
-    fun completeDownload(downloadId: String): Boolean {
-        val download = pendingDownloads[downloadId] ?: return false
+    /** End the session and hand its spooled file over to the caller, who deletes it. */
+    fun completeDownload(downloadId: String): PendingDownload? {
+        val download = pendingDownloads[downloadId] ?: return null
         return try {
             synchronized(download) {
-                if (download.completed) return false
-                download.outputStream.flush()
                 download.outputStream.close()
-                download.completed = true
             }
-            true
+            // destroy() or a cancel may have deleted the file by now
+            download.takeIf { pendingDownloads.remove(downloadId, it) }
         } catch (e: Exception) {
             Log.e("BlobDownloadHandler", "Failed to complete download $downloadId", e)
             closeDownload(downloadId)
-            false
+            null
         }
     }
 
     fun cancelDownload(downloadId: String) = closeDownload(downloadId)
-
-    /** Intercept requests to the internal blob URL and serve the completed file. */
-    fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
-        val url = request.url
-        if (url.scheme != "https" || url.host != BLOB_DOWNLOAD_HOST) return null
-
-        val downloadId = url.path?.substring(1)?.takeIf { it.isNotEmpty() }
-            ?: return createErrorResponse("Invalid download ID")
-        val download = pendingDownloads[downloadId]
-            ?: return createErrorResponse("Download not found")
-
-        if (!download.completed) return createErrorResponse("Download is not ready")
-        val input = runCatching { FileInputStream(download.tempFile) }.getOrElse {
-            closeDownload(downloadId)
-            return createErrorResponse("Download not found")
-        }
-
-        return WebResourceResponse(
-            download.mimeType ?: "application/octet-stream",
-            null,
-            CleanupInputStream(input) { closeDownload(downloadId) },
-        ).apply {
-            responseHeaders = mapOf(
-                "Content-Disposition" to "attachment; filename=\"${download.fileName}\"",
-                "Access-Control-Allow-Origin" to "*",
-            )
-        }
-    }
 
     private fun closeDownload(downloadId: String) {
         val download = pendingDownloads.remove(downloadId) ?: return
@@ -147,15 +106,6 @@ class BlobDownloadHandler {
         }
     }
 
-    private fun createErrorResponse(message: String) = WebResourceResponse(
-        "text/plain",
-        "utf-8",
-        404,
-        "Not Found",
-        emptyMap(),
-        ByteArrayInputStream(message.toByteArray(Charsets.UTF_8)),
-    )
-
     private fun cleanupStaleDownloads() {
         val now = System.currentTimeMillis()
         val staleIds = pendingDownloads.entries
@@ -170,20 +120,5 @@ class BlobDownloadHandler {
     fun destroy() {
         closed = true
         pendingDownloads.keys.toList().forEach(::closeDownload)
-    }
-
-    private class CleanupInputStream(
-        input: InputStream,
-        private val onClose: () -> Unit,
-    ) : FilterInputStream(input) {
-        override fun close() {
-            try {
-                super.close()
-            } catch (error: IOException) {
-                Log.w("BlobDownloadHandler", "Could not close download response", error)
-            } finally {
-                onClose()
-            }
-        }
     }
 }

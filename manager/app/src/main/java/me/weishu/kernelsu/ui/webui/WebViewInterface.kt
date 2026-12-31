@@ -30,7 +30,6 @@ import com.topjohnwu.superuser.internal.UiThreadHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import me.weishu.kernelsu.R
 import me.weishu.kernelsu.ui.util.DownloadManager
@@ -46,6 +45,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.CompletableFuture
 
 class WebViewInterface(private val state: WebUIState) {
@@ -277,7 +277,7 @@ class WebViewInterface(private val state: WebUIState) {
 
 class WebUIDownloadInterface(private val state: WebUIState) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    internal val blobDownloads = BlobDownloadHandler()
+    private val blobDownloads = BlobDownloadHandler()
     private val webView get() = state.webView
 
     companion object {
@@ -300,9 +300,18 @@ class WebUIDownloadInterface(private val state: WebUIState) {
 
     @JavascriptInterface
     fun save(base64: String, fileName: String?) {
-        val currentWebView = webView ?: return
-        val context = currentWebView.context
-        val displayName = sanitizeWebUIDownloadFileName(fileName)
+        val context = webView?.context ?: return
+        saveToDownloads(context, sanitizeWebUIDownloadFileName(fileName)) {
+            ByteArrayInputStream(Base64.decode(base64, Base64.DEFAULT))
+        }
+    }
+
+    private fun saveToDownloads(
+        context: Context,
+        displayName: String,
+        onDone: () -> Unit = {},
+        openSource: () -> InputStream,
+    ) {
         val mimeType = resolveDownloadMimeType(displayName, null)
         val notificationManager = context.getSystemService(NotificationManager::class.java)
         val downloadId = DownloadManager.registerLocalSave(
@@ -317,56 +326,50 @@ class WebUIDownloadInterface(private val state: WebUIState) {
             var pendingUri: Uri? = null
             var pendingFile: File? = null
             val savedUri = try {
-                val decoded = Base64.decode(base64, Base64.DEFAULT)
-                var lastProgress = -1
-                val onBytesWritten: (Long) -> Unit = { written ->
-                    val progress = if (decoded.isEmpty()) {
-                        100
-                    } else {
-                        ((written * 100L) / decoded.size.toLong()).toInt().coerceIn(0, 100)
+                openSource().use { input ->
+                    val size = input.available()
+                    var lastProgress = -1
+                    val onBytesWritten: (Long) -> Unit = { written ->
+                        val progress = if (size == 0) 100 else ((written * 100L) / size).toInt().coerceIn(0, 100)
+                        DownloadManager.updateProgress(downloadId, progress)
+                        if (progress - lastProgress >= 2 || progress == 100) {
+                            notificationManager.notify(
+                                WEBUI_NOTIFICATION_ID_BASE + downloadId,
+                                buildProgressNotification(context, displayName, progress)
+                            )
+                            lastProgress = progress
+                        }
                     }
-                    DownloadManager.updateProgress(downloadId, progress)
-                    if (progress - lastProgress >= 2 || progress == 100) {
-                        notificationManager.notify(
-                            WEBUI_NOTIFICATION_ID_BASE + downloadId,
-                            buildProgressNotification(context, displayName, progress)
-                        )
-                        lastProgress = progress
-                    }
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    val values = android.content.ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                        put(MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                    val uri = context.contentResolver.insert(collection, values)
-                        ?: error("Failed to create download")
-                    pendingUri = uri
-                    ByteArrayInputStream(decoded).use { input ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                        val values = android.content.ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val uri = context.contentResolver.insert(collection, values)
+                            ?: error("Failed to create download")
+                        pendingUri = uri
                         val output = context.contentResolver.openOutputStream(uri)
                             ?: error("Failed to open download")
                         output.use { stream ->
                             writeWebUIDownload(input, stream, onBytesWritten)
                         }
-                    }
-                    val published = android.content.ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }
-                    if (context.contentResolver.update(uri, published, null, null) != 1) {
-                        error("Failed to publish download")
-                    }
-                    uri
-                } else {
-                    val target = resolveWebUIDownloadFile(File(context.cacheDir, "downloads"), displayName)
-                    pendingFile = target
-                    ByteArrayInputStream(decoded).use { input ->
+                        val published = android.content.ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        if (context.contentResolver.update(uri, published, null, null) != 1) {
+                            error("Failed to publish download")
+                        }
+                        uri
+                    } else {
+                        val target = resolveWebUIDownloadFile(File(context.cacheDir, "downloads"), displayName)
+                        pendingFile = target
                         writeWebUIDownload(target, input, onBytesWritten = onBytesWritten)
+                        pendingFile = null
+                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
                     }
-                    pendingFile = null
-                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
                 }
             } catch (throwable: Throwable) {
                 pendingUri?.let { context.contentResolver.delete(it, null, null) }
@@ -374,8 +377,10 @@ class WebUIDownloadInterface(private val state: WebUIState) {
                 Log.e("WebUIDownload", "Failed to save $displayName", throwable)
                 DownloadManager.markFailed(downloadId, throwable.message ?: "Unknown error")
                 notificationManager.notify(WEBUI_NOTIFICATION_ID_BASE + downloadId, buildFailureNotification(context, displayName))
-                postToast(currentWebView.context.getString(R.string.download_failed_content, displayName))
+                postToast(context.getString(R.string.download_failed_content, displayName))
                 null
+            } finally {
+                onDone()
             }
 
             if (savedUri != null) {
@@ -384,19 +389,18 @@ class WebUIDownloadInterface(private val state: WebUIState) {
                     WEBUI_NOTIFICATION_ID_BASE + downloadId,
                     buildCompletionNotification(context, downloadId, displayName, savedUri, mimeType)
                 )
-                postToast(currentWebView.context.getString(R.string.download_complete_content, displayName))
+                postToast(context.getString(R.string.download_complete_content, displayName))
             }
         }
     }
 
     @JavascriptInterface
-    fun startChunkedDownload(fileName: String?, mimeType: String?): String {
+    fun startChunkedDownload(fileName: String?): String {
         val currentWebView = webView ?: return ""
         val sanitizedFileName = sanitizeWebUIDownloadFileName(fileName)
         return runCatching {
             blobDownloads.registerBlobDownload(
                 sanitizedFileName,
-                mimeType,
                 currentWebView.context.cacheDir,
             )
         }.getOrElse {
@@ -412,7 +416,14 @@ class WebUIDownloadInterface(private val state: WebUIState) {
 
     @JavascriptInterface
     fun completeChunkedDownload(downloadId: String): Boolean {
-        return blobDownloads.completeDownload(downloadId)
+        val context = webView?.context ?: return false
+        val download = blobDownloads.completeDownload(downloadId) ?: return false
+        saveToDownloads(
+            context,
+            download.fileName,
+            onDone = { download.tempFile.delete() },
+        ) { download.tempFile.inputStream() }
+        return true
     }
 
     @JavascriptInterface
@@ -421,7 +432,7 @@ class WebUIDownloadInterface(private val state: WebUIState) {
     }
 
     fun destroy() {
-        scope.cancel()
+        // Saves already started run to the end: cancelling one before its first step leaves its notification behind
         blobDownloads.destroy()
     }
 
