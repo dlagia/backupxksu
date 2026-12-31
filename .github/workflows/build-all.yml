@@ -4023,6 +4023,32 @@ jobs:
                "\n", ""),
           ])
 
+          tambal(C, "readdir direktori virtual mengunci inode backing", "nm_iterate_backing(", [
+              ("static int nm_iterate_view(struct file *file,",
+               "/* The VFS only locked the virtual inode, the backing directory needs its own lock */\n"
+               "static int nm_iterate_backing(struct file *file, struct file *real_file, struct dir_context *ctx,\n"
+               "                              const struct file_operations *fop)\n"
+               "{\n"
+               "    struct inode *inode = file_inode(real_file);\n"
+               "    bool shared = fop->iterate_shared != NULL;\n"
+               "    int ret;\n"
+               "\n"
+               "    if (file == real_file) return nm_call_iterate(file, ctx, fop);\n"
+               "    if (shared) inode_lock_shared(inode);\n"
+               "    else inode_lock(inode);\n"
+               "    ret = IS_DEADDIR(inode) ? -ENOENT : nm_call_iterate(real_file, ctx, fop);\n"
+               "    if (shared) inode_unlock_shared(inode);\n"
+               "    else inode_unlock(inode);\n"
+               "    return ret;\n"
+               "}\n"
+               "\n"
+               "static int nm_iterate_view(struct file *file,"),
+              ("        return nm_call_iterate(real_file, ctx, fop);\n",
+               "        return nm_iterate_backing(file, real_file, ctx, fop);\n"),
+              ("    res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);\n",
+               "    res = nm_iterate_backing(file, real_file, &proxy_ctx.ctx, fop);\n"),
+          ])
+
           tambal(C, "jenis rule dari d_type yang tetap, bukan inode backing",
                  "rule->flags || rule->d_type != DT_REG", [
               ("rule->flags || !S_ISREG(d_backing_inode(rule->r_path.dentry)->i_mode)",
