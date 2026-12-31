@@ -2,12 +2,12 @@ package me.weishu.kernelsu.ui.viewmodel
 
 import android.util.Log
 import androidx.lifecycle.ViewModel
-import kotlinx.coroutines.Dispatchers
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.data.repository.TemplateRepository
 import me.weishu.kernelsu.data.repository.TemplateRepositoryImpl
@@ -31,13 +31,12 @@ class TemplateViewModel(
     private val _uiState = MutableStateFlow(TemplateUiState())
     val uiState: StateFlow<TemplateUiState> = _uiState.asStateFlow()
 
-    suspend fun fetchTemplates(sync: Boolean = false) {
-        _uiState.update { it.copy(isRefreshing = true, error = null) }
+    // Not in the caller's scope: leaving the screen would keep isRefreshing set
+    fun fetchTemplates(sync: Boolean = false) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshing = true, error = null) }
 
-        val result = repo.getTemplates(sync)
-
-        withContext(Dispatchers.Main) {
-            result.onSuccess { templates ->
+            repo.getTemplates(sync).onSuccess { templates ->
                 val comparator = compareBy(TemplateInfo::local).reversed().then(
                     compareBy(
                         Collator.getInstance(Locale.getDefault()), TemplateInfo::id

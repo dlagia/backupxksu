@@ -47,16 +47,17 @@ class TemplateRepositoryImpl : TemplateRepository {
                 }
             }
 
-            (0 until array.length()).forEach { i ->
+            val imported = (0 until array.length()).count { i ->
                 runCatching {
                     val template = array.getJSONObject(i)
                     val id = template.getString("id")
                     template.put("local", true)
-                    setAppProfileTemplate(id, template.toString())
+                    TemplateInfo.fromJSON(template) != null && setAppProfileTemplate(id, template.toString())
                 }.onFailure { e ->
                     Log.e(TAG, "ignore invalid template: $array", e)
-                }
+                }.getOrDefault(false)
             }
+            if (imported == 0) throw Exception("invalid templates: $jsonString")
         }
     }
 

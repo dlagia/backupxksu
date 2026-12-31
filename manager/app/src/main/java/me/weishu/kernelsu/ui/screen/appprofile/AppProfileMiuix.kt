@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.R
+import me.weishu.kernelsu.data.model.rawFlags
 import me.weishu.kernelsu.ui.component.AppIconImage
 import me.weishu.kernelsu.ui.component.miuix.GlassMenuButton
 import me.weishu.kernelsu.ui.component.profile.AppProfileConfig
@@ -366,6 +367,7 @@ private fun AppProfileInner(
                                         capabilities = info.capabilities,
                                         context = info.context,
                                         namespace = info.namespace,
+                                        flags = info.rawFlags(),
                                     )
                                 )
                             } else if (profile.rootTemplate != selected || profile.rootUseDefault) {

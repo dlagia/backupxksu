@@ -49,6 +49,7 @@ fun TemplateEditorScreen(template: TemplateViewModel.TemplateInfo, readOnly: Boo
     fun updateTemplate(updatedTemplate: TemplateViewModel.TemplateInfo) {
         if (autoSave) {
             if (!saveTemplate(updatedTemplate)) {
+                showToast(saveTemplateFailed)
                 return
             }
         }

@@ -7,6 +7,7 @@ import kotlinx.parcelize.Parcelize
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.profile.Capabilities
 import me.weishu.kernelsu.profile.Groups
+import me.weishu.kernelsu.toRawFlags
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -171,3 +172,6 @@ data class TemplateInfo(
         }
     }
 }
+
+fun TemplateInfo.rawFlags(): Long =
+    Natives.Profile.RootProfileFlag.entries.filter { it.ordinal in flags }.toRawFlags()

@@ -72,9 +72,7 @@ fun AppProfileTemplateScreen() {
     val actions = TemplateActions(
         onBack = dropUnlessResumed { navigator.pop() },
         onRefresh = { forceSync ->
-            scope.launch {
-                viewModel.fetchTemplates(forceSync)
-            }
+            viewModel.fetchTemplates(forceSync)
         },
         onImport = {
             scope.launch {

@@ -15,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.R
+import me.weishu.kernelsu.data.model.rawFlags
 import me.weishu.kernelsu.ui.component.material.SegmentedColumn
 import me.weishu.kernelsu.ui.component.material.SegmentedListItem
 import me.weishu.kernelsu.ui.component.profile.dialogs.SingleSelectDialog
@@ -69,6 +70,7 @@ fun TemplateConfigMaterial(
                             capabilities = templateInfo.capabilities,
                             context = templateInfo.context,
                             namespace = templateInfo.namespace,
+                            flags = templateInfo.rawFlags(),
                         )
                     )
                 }

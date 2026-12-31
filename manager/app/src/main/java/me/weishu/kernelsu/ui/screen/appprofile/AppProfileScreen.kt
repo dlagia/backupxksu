@@ -111,6 +111,9 @@ fun AppProfileScreen(uid: Int) {
             scope.launch {
                 val profileToSave = if (primaryAppInfo.special) {
                     updatedProfile.copy(allowSu = false)
+                } else if (updatedProfile.allowSu && !profile.allowSu) {
+                    // Rules from an earlier grant are still applied at boot, show them again
+                    updatedProfile.copy(rules = getSepolicy(packageName))
                 } else {
                     updatedProfile
                 }
@@ -120,7 +123,7 @@ fun AppProfileScreen(uid: Int) {
                         return@launch
                     }
                     if (!profileToSave.rootUseDefault
-                        && profileToSave.rules.isNotEmpty()
+                        && (profileToSave.rules.isNotEmpty() || profile.rules.isNotEmpty())
                         && !primaryAppInfo.special
                         && !setSepolicy(profileToSave.name, profileToSave.rules)
                     ) {

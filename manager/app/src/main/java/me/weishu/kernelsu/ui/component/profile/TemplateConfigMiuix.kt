@@ -10,6 +10,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.R
+import me.weishu.kernelsu.data.model.rawFlags
 import me.weishu.kernelsu.ui.util.LocalPageBackdrop
 import me.weishu.kernelsu.ui.util.listAppProfileTemplates
 import me.weishu.kernelsu.ui.util.setSepolicy
@@ -73,6 +74,7 @@ fun TemplateConfigMiuix(
                                 capabilities = templateInfo.capabilities,
                                 context = templateInfo.context,
                                 namespace = templateInfo.namespace,
+                                flags = templateInfo.rawFlags(),
                             )
                         )
                     }
