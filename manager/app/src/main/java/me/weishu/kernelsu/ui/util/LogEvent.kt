@@ -1,6 +1,7 @@
 package me.weishu.kernelsu.ui.util
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.system.Os
 import com.topjohnwu.superuser.ShellUtils
@@ -8,13 +9,28 @@ import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.ui.screen.home.getManagerVersion
 import java.io.File
 import java.io.FileWriter
+import java.io.IOException
 import java.io.PrintWriter
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
+/** Builds a report and copies it to [uri], leaving nothing behind in the cache. */
+fun saveBugreport(context: Context, uri: Uri) {
+    val report = getBugreportFile(context)
+    try {
+        val output = context.contentResolver.openOutputStream(uri) ?: throw IOException("Cannot open $uri")
+        output.use { out -> report.inputStream().use { it.copyTo(out) } }
+    } finally {
+        removeAsRoot(report.absolutePath)
+    }
+}
+
 fun getBugreportFile(context: Context): File {
 
+    val shell = getRootShell(true)
     val bugreportDir = File(context.cacheDir, "bugreport")
+    // A shared report has to outlive the share sheet, so it is only removed by the next one.
+    shell.newJob().add("rm -rf ${bugreportDir.absolutePath} ${context.cacheDir.absolutePath}/KernelSU_bugreport_*.tar.gz").exec()
     bugreportDir.mkdirs()
 
     val processFile = File(bugreportDir, "process.txt")
@@ -39,8 +55,6 @@ fun getBugreportFile(context: Context): File {
     val bootConfig = File(bugreportDir, "boot_config.txt")
     val kernelConfig = File(bugreportDir, "defconfig.gz")
     val kallsyms = File(bugreportDir, "kallsyms.txt")
-
-    val shell = getRootShell(true)
 
     // busybox ps has very few features for embed devices
     shell.newJob().add("toybox ps -T -A -w -o PID,TID,UID,COMM,CMDLINE,CMD,LABEL,STAT,WCHAN > ${processFile.absolutePath}").exec()
@@ -109,8 +123,12 @@ fun getBugreportFile(context: Context): File {
 
     val targetFile = File(context.cacheDir, "KernelSU_bugreport_${current}.tar.gz")
 
-    shell.newJob().add("tar czf ${targetFile.absolutePath} -C ${bugreportDir.absolutePath} .").exec()
+    val packed = shell.newJob().add("tar czf ${targetFile.absolutePath} -C ${bugreportDir.absolutePath} .").exec().isSuccess
     shell.newJob().add("rm -rf ${bugreportDir.absolutePath}").exec()
+    if (!packed) {
+        removeAsRoot(targetFile.absolutePath)
+        throw IOException("Cannot create ${targetFile.name}")
+    }
     shell.newJob().add("chmod 0644 ${targetFile.absolutePath}").exec()
 
     return targetFile

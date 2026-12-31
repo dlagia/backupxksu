@@ -4,19 +4,18 @@ import android.widget.Toast
 import androidx.activity.compose.LocalActivity
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.dropUnlessResumed
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
 import me.weishu.kernelsu.ui.LocalUiMode
 import me.weishu.kernelsu.ui.UiMode
 import me.weishu.kernelsu.ui.navigation3.LocalNavigator
+import me.weishu.kernelsu.ui.viewmodel.CommandOutputViewModel
+import java.util.UUID
 
 @Composable
 fun ExecuteModuleActionScreen(moduleId: String, fromShortcut: Boolean = false) {
@@ -24,9 +23,8 @@ fun ExecuteModuleActionScreen(moduleId: String, fromShortcut: Boolean = false) {
     val context = LocalContext.current
     val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
-    var text by rememberSaveable { mutableStateOf("") }
-    val logContent = remember { StringBuilder() }
-    var isComplete by rememberSaveable { mutableStateOf(false) }
+    val visit = rememberSaveable { UUID.randomUUID().toString() }
+    val output = viewModel<CommandOutputViewModel>(key = "action-$visit")
     val uiMode = LocalUiMode.current
     val snackbarHost = remember { SnackbarHostState() }
     val exitExecute = {
@@ -47,32 +45,20 @@ fun ExecuteModuleActionScreen(moduleId: String, fromShortcut: Boolean = false) {
         }
     }
 
-    // Always auto disable from shortcuts
-    LaunchedEffect(isComplete) {
-        if (isComplete) {
-            if (fromShortcut) {
-                exitExecute()
-            }
-        }
-    }
-
     ExecuteModuleActionEffect(
         moduleId = moduleId,
-        text = text,
-        logContent = logContent,
+        output = output,
         fromShortcut = fromShortcut,
-        onTextUpdate = { text = it },
-        onComplete = { isComplete = true },
         onExit = exitExecute
     )
 
     val state = ExecuteModuleActionUiState(
-        text = text,
-        isComplete = isComplete,
+        text = output.text,
+        isComplete = output.result != null,
     )
     val actions = ExecuteModuleActionScreenActions(
         onBack = dropUnlessResumed { navigator.pop() },
-        onSaveLog = saveLog(logContent, scope) { showMessage(it) },
+        onSaveLog = saveLog(output.logContent, scope) { showMessage(it) },
         onClose = exitExecute,
     )
 

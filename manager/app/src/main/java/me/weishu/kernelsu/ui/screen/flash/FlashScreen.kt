@@ -3,6 +3,7 @@ package me.weishu.kernelsu.ui.screen.flash
 import android.widget.Toast
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -12,6 +13,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.dropUnlessResumed
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
@@ -24,7 +26,10 @@ import me.weishu.kernelsu.data.repository.isSoftRebootPreferred
 import me.weishu.kernelsu.ui.LocalUiMode
 import me.weishu.kernelsu.ui.UiMode
 import me.weishu.kernelsu.ui.navigation3.LocalNavigator
+import me.weishu.kernelsu.ui.screen.executemoduleaction.saveLog
 import me.weishu.kernelsu.ui.util.reboot
+import me.weishu.kernelsu.ui.viewmodel.CommandOutputViewModel
+import java.util.UUID
 
 @Composable
 fun FlashScreen(
@@ -35,10 +40,15 @@ fun FlashScreen(
     val navigator = LocalNavigator.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var text by rememberSaveable { mutableStateOf("") }
-    val logContent = remember { StringBuilder() }
-    var showRebootAction by rememberSaveable { mutableStateOf(false) }
-    var flashingStatus by rememberSaveable { mutableStateOf(FlashingStatus.FLASHING) }
+    val visit = rememberSaveable { UUID.randomUUID().toString() }
+    val output = viewModel<CommandOutputViewModel>(key = "flash-$visit")
+    var started by rememberSaveable { mutableStateOf(false) }
+    val result = output.result
+    val flashingStatus = when (result?.code) {
+        null -> FlashingStatus.FLASHING
+        0 -> FlashingStatus.SUCCESS
+        else -> FlashingStatus.FAILED
+    }
     var actionInProgress by rememberSaveable { mutableStateOf(false) }
     val needJailbreakWarning = flashIt is FlashIt.FlashBoot && Natives.isLateLoadMode
     // Soft reboot keeps the jailbreak and still applies modules
@@ -68,22 +78,27 @@ fun FlashScreen(
         }
     }
 
-    FlashEffect(
-        flashIt = flashIt,
-        text = text,
-        logContent = logContent,
-        onTextUpdate = { text = it },
-        onShowRebootChange = { showRebootAction = it },
-        onFlashingStatusChange = { status ->
-            flashingStatus = status
-            if (flashIt is FlashIt.FlashModules) onModuleFlashFinished()
-        },
-        enabled = flashingEnabled,
-    )
+    LaunchedEffect(flashingEnabled) {
+        if (started) {
+            // The process died meanwhile: the outcome is unknown, and flashing again is not ours to decide.
+            if (!output.started) navigator.pop()
+        } else if (flashingEnabled) {
+            started = true
+            output.start { onStdout, onStderr ->
+                flashIt(flashIt, onStdout, onStderr).apply {
+                    if (code != 0) onStdout("Error code: $code.\n $err Please save and check the log.")
+                    if (showReboot) onStdout("\n\n")
+                }
+            }
+        }
+    }
+    LaunchedEffect(result) {
+        if (result != null && flashIt is FlashIt.FlashModules) onModuleFlashFinished()
+    }
 
     val state = FlashUiState(
-        text = text,
-        showRebootAction = showRebootAction,
+        text = output.text,
+        showRebootAction = result?.showReboot == true,
         flashingStatus = flashingStatus,
         showJailbreakWarning = isWarningPending(),
         rebootLabelRes = if (softReboot) R.string.reboot_soft else R.string.reboot,
@@ -91,7 +106,7 @@ fun FlashScreen(
     )
     val actions = FlashScreenActions(
         onBack = dropUnlessResumed { if (backEnabled) navigator.pop() },
-        onSaveLog = saveLog(logContent, scope) { showMessage(it) },
+        onSaveLog = saveLog(output.logContent, scope, "KernelSU_install_log") { showMessage(it) },
         onReboot = {
             actionInProgress = true
             scope.launch {

@@ -212,6 +212,7 @@
     <string name="selected_lkm">LKM dipilih: %s</string>
     <string name="save_log">Simpan log</string>
     <string name="log_saved">Log disimpan</string>
+    <string name="log_failed">Gagal mengumpulkan log: %s</string>
     <string name="settings_sucompat">Perintah klasik SU</string>
     <string name="settings_sucompat_summary">Izinkan akses root melalui /system/bin/su pada proses baru yang dibuat</string>
     <string name="settings_kernel_umount">Umount kernel</string>

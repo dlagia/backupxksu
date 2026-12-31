@@ -26,6 +26,7 @@ import me.weishu.kernelsu.R
 import me.weishu.kernelsu.ui.component.dialog.LoadingDialogHandle
 import me.weishu.kernelsu.ui.util.LocalPageBackdrop
 import me.weishu.kernelsu.ui.util.getBugreportFile
+import me.weishu.kernelsu.ui.util.saveBugreport
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.glass.GlassCard
@@ -50,22 +51,17 @@ fun SendLogDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val logSavedText = stringResource(R.string.log_saved)
+    val logFailedText = stringResource(R.string.log_failed)
     val sendLogText = stringResource(R.string.send_log)
     val exportBugreportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/gzip")
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch(Dispatchers.IO) {
-            loadingDialog.show()
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                getBugreportFile(context).inputStream().use {
-                    it.copyTo(output)
-                }
-            }
-            loadingDialog.hide()
-            withContext(Dispatchers.Main) {
-                Toast.makeText(context, logSavedText, Toast.LENGTH_SHORT).show()
-            }
+        scope.launch {
+            val message = loadingDialog.withLoading {
+                withContext(Dispatchers.IO) { runCatching { saveBugreport(context, uri) } }
+            }.fold({ logSavedText }, { logFailedText.format(it.message) })
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
     }
     GlassDialog(
@@ -121,8 +117,11 @@ fun SendLogDialog(
                             onDismissRequest()
                             val bugreport = loadingDialog.withLoading {
                                 withContext(Dispatchers.IO) {
-                                    getBugreportFile(context)
+                                    runCatching { getBugreportFile(context) }
                                 }
+                            }.getOrElse {
+                                Toast.makeText(context, logFailedText.format(it.message), Toast.LENGTH_SHORT).show()
+                                return@launch
                             }
 
                             val uri: Uri =

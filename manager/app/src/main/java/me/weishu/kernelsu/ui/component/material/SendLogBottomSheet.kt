@@ -45,6 +45,7 @@ import me.weishu.kernelsu.BuildConfig
 import me.weishu.kernelsu.R
 import me.weishu.kernelsu.ui.component.dialog.rememberLoadingDialog
 import me.weishu.kernelsu.ui.util.getBugreportFile
+import me.weishu.kernelsu.ui.util.saveBugreport
 import top.yukonga.miuix.kmp.nav.gesture.WindowNavigationEventBridge
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -65,6 +66,7 @@ fun SendLogBottomSheet(
     val context = LocalContext.current
     val activity = context.findComponentActivity()
     val logSaved = stringResource(R.string.log_saved)
+    val logFailed = stringResource(R.string.log_failed)
     val sendLog = stringResource(R.string.send_log)
     val loadingDialog = rememberLoadingDialog()
     val haptic = LocalHapticFeedback.current
@@ -85,20 +87,14 @@ fun SendLogBottomSheet(
         val lifecycleScope = activity?.lifecycleScope ?: scope
         lifecycleScope.launch {
             loadingDialog.show()
-            try {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { output ->
-                        getBugreportFile(context).inputStream().use {
-                            it.copyTo(output)
-                        }
-                    }
-                }
+            val result = try {
+                withContext(Dispatchers.IO) { runCatching { saveBugreport(context, uri) } }
             } finally {
                 loadingDialog.hide()
             }
             dismiss()
             snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar(logSaved)
+            snackbarHostState.showSnackbar(result.fold({ logSaved }, { logFailed.format(it.message) }))
         }
     }
     ModalBottomSheet(
@@ -144,8 +140,15 @@ fun SendLogBottomSheet(
                             scope.launch {
                                 val bugreport = loadingDialog.withLoading {
                                     withContext(Dispatchers.IO) {
-                                        getBugreportFile(context)
+                                        runCatching { getBugreportFile(context) }
                                     }
+                                }.getOrElse {
+                                    dismiss()
+                                    // The sheet's own scope ends with it.
+                                    activity?.lifecycleScope?.launch {
+                                        snackbarHostState.showSnackbar(logFailed.format(it.message))
+                                    }
+                                    return@launch
                                 }
 
                                 val uri: Uri = FileProvider.getUriForFile(

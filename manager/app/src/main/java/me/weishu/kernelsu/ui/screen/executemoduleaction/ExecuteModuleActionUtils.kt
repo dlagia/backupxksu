@@ -1,11 +1,13 @@
 package me.weishu.kernelsu.ui.screen.executemoduleaction
 
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CoroutineScope
@@ -14,7 +16,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.weishu.kernelsu.R
 import me.weishu.kernelsu.data.repository.ModuleRepositoryImpl
+import me.weishu.kernelsu.ui.util.FlashResult
 import me.weishu.kernelsu.ui.util.runModuleAction
+import me.weishu.kernelsu.ui.viewmodel.CommandOutputViewModel
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -23,20 +27,20 @@ import java.util.Locale
 @Composable
 fun ExecuteModuleActionEffect(
     moduleId: String,
-    text: String,
-    logContent: StringBuilder,
+    output: CommandOutputViewModel,
     fromShortcut: Boolean,
-    onTextUpdate: (String) -> Unit,
-    onComplete: () -> Unit = {},
     onExit: () -> Unit
 ) {
     val context = LocalContext.current
     val noModule = stringResource(R.string.no_such_module)
     val moduleUnavailable = stringResource(R.string.module_unavailable)
     val moduleActionSuccess = stringResource(R.string.module_action_success)
+    var started by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        if (text.isNotEmpty()) {
+        if (started) {
+            // The process died meanwhile: there is no output left to show.
+            if (!output.started) onExit()
             return@LaunchedEffect
         }
         val repo = ModuleRepositoryImpl()
@@ -56,39 +60,19 @@ fun ExecuteModuleActionEffect(
             onExit()
             return@LaunchedEffect
         }
-        var actionResult: Boolean
-        var currentText = text
-        val mainHandler = Handler(Looper.getMainLooper())
-        withContext(Dispatchers.IO) {
-            runModuleAction(
-                moduleId = moduleId,
-                onStdout = {
-                    val tempText = "$it\n"
-                    if (tempText.startsWith("[H[J")) { // clear command
-                        currentText = tempText.substring(6)
-                    } else {
-                        currentText += tempText
-                    }
-                    mainHandler.post {
-                        onTextUpdate(currentText)
-                    }
-                    logContent.append(it).append("\n")
-                },
-                onStderr = {
-                    logContent.append(it).append("\n")
-                }
-            ).let {
-                actionResult = it
-            }
+        started = true
+        output.start { onStdout, onStderr ->
+            FlashResult(if (runModuleAction(moduleId, onStdout, onStderr)) 0 else 1, "", false)
         }
-        if (actionResult && fromShortcut) {
-            Toast.makeText(
-                context,
-                moduleActionSuccess,
-                Toast.LENGTH_SHORT
-            ).show()
+    }
+
+    // Always auto disable from shortcuts
+    LaunchedEffect(output.result) {
+        val result = output.result
+        if (result != null && fromShortcut) {
+            if (result.code == 0) Toast.makeText(context, moduleActionSuccess, Toast.LENGTH_SHORT).show()
+            onExit()
         }
-        onComplete()
     }
 }
 
@@ -106,8 +90,13 @@ fun saveLog(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                 "${fileNamePrefix}_${date}.log"
             )
-            file.writeText(logContent.toString())
-            showMessage("Log saved to ${file.absolutePath}")
+            val content = logContent.toString()
+            val message = withContext(Dispatchers.IO) {
+                runCatching { file.writeText(content) }
+                    .onFailure { file.delete() }
+                    .fold({ "Log saved to ${file.absolutePath}" }, { "Failed to save log: ${it.message}" })
+            }
+            showMessage(message)
         }
     }
 }
