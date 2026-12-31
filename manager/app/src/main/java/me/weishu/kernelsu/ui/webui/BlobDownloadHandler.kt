@@ -17,15 +17,20 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Handles blob downloads by spooling chunks to a temporary file before WebView
- * requests the generated internal URL.
+ * requests the generated internal URL. One per WebUI: closing one must not drop
+ * the downloads of another that is still open.
  */
-object BlobDownloadHandler {
-    private const val BLOB_DOWNLOAD_HOST = "blob-download.kernelsu.internal"
-    private const val STALE_THRESHOLD_MS = 5 * 60 * 1000L
+class BlobDownloadHandler {
+    private companion object {
+        const val BLOB_DOWNLOAD_HOST = "blob-download.kernelsu.internal"
+        const val STALE_THRESHOLD_MS = 5 * 60 * 1000L
+    }
 
     private val pendingDownloads = ConcurrentHashMap<String, PendingDownload>()
     @Volatile
     private var lastCleanupTime = System.currentTimeMillis()
+    @Volatile
+    private var closed = false
 
     private data class PendingDownload(
         val fileName: String,
@@ -36,7 +41,7 @@ object BlobDownloadHandler {
         @Volatile var completed: Boolean = false,
     )
 
-    /** Register a new blob download session and return its internal URL. */
+    /** Register a new blob download session and return its internal URL, or "" once the WebUI is gone. */
     fun registerBlobDownload(fileName: String, mimeType: String?, cacheDir: File): String {
         val downloadId = UUID.randomUUID().toString()
         val tempFile = File.createTempFile("ksu-blob-", ".download", cacheDir)
@@ -46,6 +51,10 @@ object BlobDownloadHandler {
             tempFile = tempFile,
             outputStream = tempFile.outputStream().buffered(64 * 1024),
         )
+        if (closed) {
+            closeDownload(downloadId)
+            return ""
+        }
 
         val now = System.currentTimeMillis()
         if (now - lastCleanupTime > STALE_THRESHOLD_MS) {
@@ -158,7 +167,10 @@ object BlobDownloadHandler {
         }
     }
 
-    fun cleanup() = pendingDownloads.keys.toList().forEach(::closeDownload)
+    fun destroy() {
+        closed = true
+        pendingDownloads.keys.toList().forEach(::closeDownload)
+    }
 
     private class CleanupInputStream(
         input: InputStream,

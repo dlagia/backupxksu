@@ -52,6 +52,7 @@ class WebViewInterface(private val state: WebUIState) {
     private val webView get() = state.webView
     private val modDir get() = state.modDir
     private val activeShells = OwnedResources<Shell>()
+    private val io = KsuIO()
 
     // loadUrl("javascript:...") is subject to Chromium's URL length limit and URL-decodes the payload.
     private fun evaluateJavascript(script: String) {
@@ -263,19 +264,20 @@ class WebViewInterface(private val state: WebUIState) {
     }
 
     @JavascriptInterface
-    fun io() = KsuIO
+    fun io() = io
 
     @JavascriptInterface
     fun pm() = KsuPm
 
     fun destroy() {
         activeShells.closeAll()
-        KsuIO.destroy()
+        io.destroy()
     }
 }
 
 class WebUIDownloadInterface(private val state: WebUIState) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val blobDownloads = BlobDownloadHandler()
     private val webView get() = state.webView
 
     companion object {
@@ -392,7 +394,7 @@ class WebUIDownloadInterface(private val state: WebUIState) {
         val currentWebView = webView ?: return ""
         val sanitizedFileName = sanitizeWebUIDownloadFileName(fileName)
         return runCatching {
-            BlobDownloadHandler.registerBlobDownload(
+            blobDownloads.registerBlobDownload(
                 sanitizedFileName,
                 mimeType,
                 currentWebView.context.cacheDir,
@@ -405,22 +407,22 @@ class WebUIDownloadInterface(private val state: WebUIState) {
 
     @JavascriptInterface
     fun writeDownloadChunk(downloadId: String, base64Chunk: String): Boolean {
-        return BlobDownloadHandler.writeChunk(downloadId, base64Chunk)
+        return blobDownloads.writeChunk(downloadId, base64Chunk)
     }
 
     @JavascriptInterface
     fun completeChunkedDownload(downloadId: String): Boolean {
-        return BlobDownloadHandler.completeDownload(downloadId)
+        return blobDownloads.completeDownload(downloadId)
     }
 
     @JavascriptInterface
     fun cancelChunkedDownload(downloadId: String) {
-        BlobDownloadHandler.cancelDownload(downloadId)
+        blobDownloads.cancelDownload(downloadId)
     }
 
     fun destroy() {
         scope.cancel()
-        BlobDownloadHandler.cleanup()
+        blobDownloads.destroy()
     }
 
     private fun postToast(message: String) {

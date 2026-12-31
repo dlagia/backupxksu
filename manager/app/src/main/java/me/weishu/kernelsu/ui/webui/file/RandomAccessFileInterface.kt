@@ -6,7 +6,7 @@ import android.webkit.JavascriptInterface
 import com.topjohnwu.superuser.io.SuRandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
 
-class RandomAccessFileInterface {
+class RandomAccessFileInterface(private val io: KsuIO) {
     companion object {
         private const val MAX_OPEN_FILES = 30
     }
@@ -19,10 +19,7 @@ class RandomAccessFileInterface {
             Log.w(TAG, "RandomAccessFile open rejected: too many open files")
             return ""
         }
-        val raf = SuRandomAccessFile.open(path, mode)
-        val id = java.util.UUID.randomUUID().toString()
-        openFiles[id] = raf
-        id
+        io.track(openFiles, SuRandomAccessFile.open(path, mode))
     }.onFailure { Log.e(TAG, "RandomAccessFile open failed", it) }.getOrElse { "" }
 
     @JavascriptInterface
