@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.LocalActivity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -154,6 +155,7 @@ private fun parseValidatedDeepLink(uri: Uri?): KsuDeepLink? {
 @Composable
 fun IntentDispatcher(intentChannel: ReceiveChannel<Intent>) {
     val context = LocalContext.current
+    val activity = LocalActivity.current
     val resources = LocalResources.current
     val navigator = LocalNavigator.current
     val isSafeMode = Natives.isSafeMode
@@ -217,6 +219,8 @@ fun IntentDispatcher(intentChannel: ReceiveChannel<Intent>) {
                 val webIntent = Intent(context, WebUIActivity::class.java)
                     .setData(buildInternalWebUiUri(action.moduleId))
                 context.startActivity(webIntent)
+                // The shortcut cleared this task just to get here: leave only the WebUI behind
+                activity?.finishAndRemoveTask()
             }
         }
     }
