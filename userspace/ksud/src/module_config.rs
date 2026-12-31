@@ -111,6 +111,16 @@ fn ensure_config_dir(module_id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Hold the result across load and save: commands running at once would drop each other's keys
+fn lock_config(module_id: &str) -> Result<File> {
+    crate::module::validate_module_id(module_id)?;
+    let dir = File::open(ensure_config_dir(module_id)?)
+        .with_context(|| "Failed to open config directory")?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+        .with_context(|| "Failed to lock config directory")?;
+    Ok(dir)
+}
+
 /// Load config from binary file
 pub fn load_config(module_id: &str, config_type: ConfigType) -> Result<HashMap<String, String>> {
     crate::module::validate_module_id(module_id)?;
@@ -299,6 +309,7 @@ pub fn set_config_value(
     validate_config_key(key)?;
     validate_config_value(value)?;
 
+    let _lock = lock_config(module_id)?;
     let mut config = load_config(module_id, config_type)?;
     config.insert(key.to_string(), value.to_string());
 
@@ -309,6 +320,7 @@ pub fn set_config_value(
 
 /// Delete a single config value
 pub fn delete_config_value(module_id: &str, key: &str, config_type: ConfigType) -> Result<()> {
+    let _lock = lock_config(module_id)?;
     let mut config = load_config(module_id, config_type)?;
 
     if config.remove(key).is_none() {
@@ -326,6 +338,7 @@ pub fn clear_config(module_id: &str, config_type: ConfigType) -> Result<()> {
     let config_path = get_config_path(module_id, config_type);
 
     if config_path.exists() {
+        let _lock = lock_config(module_id)?;
         fs::remove_file(&config_path)
             .with_context(|| format!("Failed to remove config file: {}", config_path.display()))?;
         debug!("Cleared config: {}", config_path.display());
