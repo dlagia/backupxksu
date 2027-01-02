@@ -36,7 +36,15 @@ class CommandOutputViewModel : ViewModel() {
         if (started) return
         started = true
         viewModelScope.launch {
-            result = withContext(Dispatchers.IO) { command(::onStdout, ::onStderr) }
+            result = withContext(Dispatchers.IO) {
+                try {
+                    command(::onStdout, ::onStderr)
+                } catch (e: Exception) {
+                    val message = "! ${e.message ?: e}"
+                    onStderr(message)
+                    FlashResult(1, message, false)
+                }
+            }
         }
     }
 

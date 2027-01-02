@@ -46,7 +46,6 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.util.concurrent.CompletableFuture
 
 class WebViewInterface(private val state: WebUIState) {
     private val webView get() = state.webView
@@ -152,12 +151,8 @@ class WebViewInterface(private val state: WebUIState) {
             }
         }
 
-        val future = shell.newJob().add(finalCommand.toString()).to(stdout, stderr).enqueue()
-        val completableFuture = CompletableFuture.supplyAsync {
-            future.get()
-        }
-
-        completableFuture.thenAccept { result ->
+        // Waiting on the small common pool would hold back the exit of other spawns
+        shell.newJob().add(finalCommand.toString()).to(stdout, stderr).submit(Shell.EXECUTOR) { result ->
             if (result.code != 0) {
                 val emitErrCode =
                     "(function() { try { var err = new Error(); err.exitCode = ${result.code}; err.message = ${
@@ -174,7 +169,6 @@ class WebViewInterface(private val state: WebUIState) {
             val emitExitCode =
                 $$"(function() { try { $${callbackFunc}.emit('exit', $${result.code}); } catch(e) { console.error(`emitExit error: ${e}`); } })();"
             evaluateJavascript(emitExitCode)
-        }.whenComplete { _, _ ->
             activeShells.remove(shell)
             try {
                 shell.close()

@@ -333,4 +333,5 @@
     <string name="nav_rail_collapse">Ciutkan bilah navigasi</string>
     <string name="settings_navigation_badge">Lencana navigasi</string>
     <string name="settings_navigation_badge_summary">Tampilkan jumlah aplikasi yang diberi akses dan modul aktif pada bilah navigasi</string>
+    <string name="file_picker_unavailable">Aplikasi pemilih file tidak tersedia</string>
 </resources>

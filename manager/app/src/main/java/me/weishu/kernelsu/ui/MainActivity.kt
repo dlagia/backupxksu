@@ -1,6 +1,7 @@
 package me.weishu.kernelsu.ui
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -337,6 +338,19 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intentChannel.trySend(intent)
+    }
+
+    // Every file picker ends here; the system one may be disabled or removed
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        try {
+            super.startActivityForResult(intent, requestCode, options)
+        } catch (e: ActivityNotFoundException) {
+            // startActivity() passes a negative code and has its own handlers
+            if (requestCode < 0) throw e
+            Toast.makeText(this, R.string.file_picker_unavailable, Toast.LENGTH_SHORT).show()
+        }
     }
 }
 

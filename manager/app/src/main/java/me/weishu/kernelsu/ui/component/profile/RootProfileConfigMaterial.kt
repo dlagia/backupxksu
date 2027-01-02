@@ -112,10 +112,15 @@ fun RootProfileConfigMaterial(
     }
 }
 
-private val ProfileIdInputTransformation = InputTransformation.byValue { _, proposed ->
+private val ProfileIdInputTransformation = InputTransformation.byValue { current, proposed ->
     val text = proposed.toString()
-    val normalized = (text.toIntOrNull() ?: 0).toString()
-    if (normalized == text) proposed else normalized
+    // An id that does not fit must not turn into root
+    val normalized = if (text.isEmpty()) "0" else text.toIntOrNull()?.toString()
+    when (normalized) {
+        null -> current
+        text -> proposed
+        else -> normalized
+    }
 }
 
 @Composable

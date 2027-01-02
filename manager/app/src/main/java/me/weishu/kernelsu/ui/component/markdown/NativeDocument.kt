@@ -6,10 +6,14 @@ import org.commonmark.ext.gfm.tables.TablesExtension
 import org.commonmark.ext.task.list.items.TaskListItemsExtension
 import org.commonmark.parser.Parser
 import org.commonmark.renderer.html.HtmlRenderer
-import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
+import org.jsoup.parser.Parser as HtmlParser
+
+// Layout recurses on the main thread for every level
+private const val MAX_DOCUMENT_DEPTH = 128
 
 internal class NativeDocument private constructor(
     val blocks: List<List<Node>>,
@@ -18,8 +22,14 @@ internal class NativeDocument private constructor(
 ) {
     companion object {
         fun parse(content: String, isMarkdown: Boolean, lazy: Boolean = true): NativeDocument {
-            val html = if (isMarkdown) markdownRenderer.render(markdownParser.parse(content)) else content
-            val body = Jsoup.parseBodyFragment(html).body()
+            val body = Document.createShell("").body()
+            try {
+                val html = if (isMarkdown) markdownRenderer.render(markdownParser.parse(content)) else content
+                body.appendChildren(HtmlParser.htmlParser().setMaxDepth(MAX_DOCUMENT_DEPTH).parseFragmentInput(html, body, ""))
+            } catch (_: StackOverflowError) {
+                // commonmark does not limit nested inline marks: show the source instead
+                body.appendElement("pre").text(content)
+            }
             body.select("script,style,iframe,object,embed,form,textarea,select,button,math,audio,video,canvas,template,applet,noscript,dialog").remove()
             val blocks = documentBlocks(body.childNodes())
             val layout = DocumentLayout()
