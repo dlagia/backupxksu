@@ -22,14 +22,9 @@ internal class NativeDocument private constructor(
 ) {
     companion object {
         fun parse(content: String, isMarkdown: Boolean, lazy: Boolean = true): NativeDocument {
+            val html = if (isMarkdown) markdownRenderer.render(markdownParser.parse(content)) else content
             val body = Document.createShell("").body()
-            try {
-                val html = if (isMarkdown) markdownRenderer.render(markdownParser.parse(content)) else content
-                body.appendChildren(HtmlParser.htmlParser().setMaxDepth(MAX_DOCUMENT_DEPTH).parseFragmentInput(html, body, ""))
-            } catch (_: StackOverflowError) {
-                // commonmark does not limit nested inline marks: show the source instead
-                body.appendElement("pre").text(content)
-            }
+            body.appendChildren(HtmlParser.htmlParser().setMaxDepth(MAX_DOCUMENT_DEPTH).parseFragmentInput(html, body, ""))
             body.select("script,style,iframe,object,embed,form,textarea,select,button,math,audio,video,canvas,template,applet,noscript,dialog").remove()
             val blocks = documentBlocks(body.childNodes())
             val layout = DocumentLayout()

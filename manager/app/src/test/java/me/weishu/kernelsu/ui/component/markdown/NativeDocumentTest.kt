@@ -18,13 +18,6 @@ class NativeDocumentTest {
     }
 
     @Test
-    fun showsSourceWhenInlineMarksNestTooDeep() {
-        val depth = 50_000
-        val block = single("**a ".repeat(depth) + "a** ".repeat(depth), isMarkdown = true)
-        assertEquals("pre", block.normalName())
-    }
-
-    @Test
     fun limitsHtmlDepth() {
         val root = single("<div>".repeat(5_000) + "x", isMarkdown = false)
         assertTrue(root.select("*").maxOf { it.parents().size } < 200)
