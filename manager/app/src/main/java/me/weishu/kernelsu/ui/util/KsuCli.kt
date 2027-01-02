@@ -27,7 +27,6 @@ import me.weishu.kernelsu.data.registry.RegistryDownloadStore
 import me.weishu.kernelsu.data.registry.copyForInstall
 import me.weishu.kernelsu.ksuApp
 import okhttp3.OkHttpClient
-import org.json.JSONArray
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -160,14 +159,6 @@ fun listModules(requireSuccess: Boolean = false): String {
     val output = result.out.joinToString("\n")
     // Strict callers must parse the real output, including blank or malformed JSON.
     return if (requireSuccess) output else output.ifBlank { "[]" }
-}
-
-fun getModuleCount(): Int {
-    val result = listModules()
-    runCatching {
-        val array = JSONArray(result)
-        return array.length()
-    }.getOrElse { return 0 }
 }
 
 fun getSuperuserCount(): Int {
