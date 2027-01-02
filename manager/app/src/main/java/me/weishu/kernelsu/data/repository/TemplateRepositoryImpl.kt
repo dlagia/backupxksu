@@ -30,7 +30,7 @@ class TemplateRepositoryImpl : TemplateRepository {
             if (localTemplateIds.isEmpty() || sync) {
                 fetchRemoteTemplates()
             }
-            listAppProfileTemplates().mapNotNull { getTemplateInfoById(it) }
+            listAppProfileTemplates().mapNotNull { getTemplateInfoById(it) }.distinctBy { it.id }
         }.onFailure { if (it is CancellationException) throw it }
     }
 

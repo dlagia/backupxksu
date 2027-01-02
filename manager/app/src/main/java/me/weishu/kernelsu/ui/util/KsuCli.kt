@@ -74,7 +74,8 @@ inline fun <T> withNewRootShell(
 fun Uri.getFileName(context: Context): String? {
     var fileName: String? = null
     val contentResolver: ContentResolver = context.contentResolver
-    val cursor: Cursor? = contentResolver.query(this, null, null, null, null)
+    // The provider throws SecurityException once the read grant is gone
+    val cursor: Cursor? = runCatching { contentResolver.query(this, null, null, null, null) }.getOrNull()
     cursor?.use {
         if (it.moveToFirst()) {
             val idx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -234,7 +235,7 @@ fun flashModule(
         try {
             val input = ksuApp.contentResolver.openInputStream(uri) ?: throw IOException("Cannot open $uri")
             input.use { copyForInstall(it, file, expected) }
-        } catch (e: IOException) {
+        } catch (e: Exception) {
             Log.w("KernelSU", "module $uri not installed: ${e.message}")
             if (e is DownloadVerificationException) {
                 // Corrupted or tampered after download: never keep it around for a retry.

@@ -150,7 +150,10 @@ class MainActivity : ComponentActivity() {
         val isManager = Natives.isManager
         if (isManager && Natives.kernelUAPIVersion == Natives.managerUAPIVersion) install()
 
-        if (savedInstanceState == null) intent?.let { intentChannel.trySend(it) }
+        // Reopening from recents replays the original intent, which was already handled
+        if (savedInstanceState == null) {
+            intent?.takeIf { it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 }?.let { intentChannel.trySend(it) }
+        }
 
         setContent {
             val viewModel = viewModel<MainActivityViewModel>()

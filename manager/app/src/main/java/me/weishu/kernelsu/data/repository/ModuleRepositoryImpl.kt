@@ -44,7 +44,10 @@ class ModuleRepositoryImpl : ModuleRepository {
                         webUiIconPath = obj.optString("webuiIcon").takeIf { it.isNotBlank() },
                         preinit = obj.optString("preinit")
                     )
-                }.toList()
+                }
+                // The lists are keyed by id, and a copied module directory keeps the same id
+                .distinctBy { it.id }
+                .toList()
         }
     }
 

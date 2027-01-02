@@ -691,6 +691,8 @@ private suspend fun loadDocumentImage(reference: ImageReference): DocumentImageF
         null
     } catch (_: IllegalArgumentException) {
         null
+    } catch (_: OutOfMemoryError) {
+        null
     }
 }
 
